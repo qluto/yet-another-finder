@@ -324,7 +324,7 @@ final class TileItem: NSCollectionViewItem {
         imageLayer.contentsGravity = .resizeAspectFill // square crop, like Photos
         imageLayer.masksToBounds = true
         v.layer?.addSublayer(imageLayer)
-        borderLayer.borderColor = NSColor.controlAccentColor.cgColor
+        borderLayer.borderColor = Theme.accent.cgColor
         borderLayer.borderWidth = 3
         borderLayer.isHidden = true
         v.layer?.addSublayer(borderLayer)

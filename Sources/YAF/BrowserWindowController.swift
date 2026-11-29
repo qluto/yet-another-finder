@@ -112,6 +112,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.title = "YAF"
+        window.backgroundColor = Theme.background
         window.minSize = NSSize(width: 700, height: 400)
         super.init(window: window)
         window.delegate = self
@@ -143,6 +144,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private func buildUI() {
         guard let content = window?.contentView else { return }
+        let backdrop = BackdropView()
+        backdrop.frame = content.bounds
+        backdrop.autoresizingMask = [.width, .height]
+        content.addSubview(backdrop)
 
         pathLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         pathLabel.lineBreakMode = .byTruncatingHead
@@ -234,7 +239,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
         // Bottom bar
         slashLabel.font = .monospacedSystemFont(ofSize: 14, weight: .bold)
-        slashLabel.textColor = .controlAccentColor
+        slashLabel.textColor = Theme.accentInk
         searchField.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         searchField.placeholderString = L.searchPlaceholder
         searchField.isBordered = false
@@ -360,7 +365,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private func setSearchBarActive(_ active: Bool) {
         searchField.isEditable = active
         searchField.isSelectable = active
-        slashLabel.textColor = active ? .controlAccentColor : .tertiaryLabelColor
+        slashLabel.textColor = active ? Theme.accentInk : .tertiaryLabelColor
         if !active {
             searchField.stringValue = ""
             searchField.placeholderString = L.keyHints
@@ -937,6 +942,8 @@ extension BrowserWindowController: NSTableViewDataSource, NSTableViewDelegate {
         updatePreview()
     }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { AccentRowView() }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let col = tableColumn, row < rows.count else { return nil }
         let r = rows[row]
@@ -1061,7 +1068,7 @@ extension BrowserWindowController {
         let visible = !shelf.isEmpty || prompt != nil
         shelfBar.isHidden = !visible
         shelfHeight.constant = visible ? Self.shelfStripHeight : 0
-        bottomGlass.tintColor = visible ? NSColor.controlAccentColor.withAlphaComponent(0.12) : nil
+        bottomGlass.tintColor = visible ? Theme.accent.withAlphaComponent(0.18) : nil
         updateBarClearance(shelfVisible: visible)
         shelfBar.render(shelf: shelf, measure: shelfStore.measure, prompt: prompt)
     }

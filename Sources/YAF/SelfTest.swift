@@ -906,6 +906,10 @@ enum SelfTest {
             report("\(label): preview card clear of the bar", card.minY >= bar.maxY, "card.minY=\(Int(card.minY)) bar.maxY=\(Int(bar.maxY))")
         }
         spin()
+        c.selectForTesting("f03.txt"); spin(0.1)
+        let rv = c.table.rowView(atRow: 3, makeIfNecessary: true)
+        report("selection drawn by the accent row view", rv is AccentRowView && rv?.isSelected == true,
+               "\(rv.map { String(describing: type(of: $0)) } ?? "nil") selected=\(rv?.isSelected ?? false) selectionStyle=\(c.table.selectionHighlightStyle.rawValue)")
         if let outDir {
             window.makeFirstResponder(c.table) // emphasized selection
             spin(0.1)

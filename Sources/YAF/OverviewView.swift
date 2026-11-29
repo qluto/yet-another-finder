@@ -92,8 +92,8 @@ struct OverviewView: View {
         Text(text)
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(Capsule().fill(Color.accentColor.opacity(0.18)))
-            .foregroundStyle(Color.accentColor)
+            .background(Capsule().fill(Color.themeAccent.opacity(0.18)))
+            .foregroundStyle(Color.themeAccentInk)
     }
 
     // B: what `l` would show, in the same order as the list
@@ -134,8 +134,8 @@ struct OverviewView: View {
         Text(text)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(Capsule().fill(Color.accentColor.opacity(0.15)))
-            .foregroundStyle(Color.accentColor)
+            .background(Capsule().fill(Color.themeAccent.opacity(0.15)))
+            .foregroundStyle(Color.themeAccentInk)
             .lineLimit(1)
             .fixedSize()
     }
@@ -155,7 +155,8 @@ struct OverviewView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).fill(Color.themeRaise)
+            .stroke(Color.themeLine, lineWidth: 1))
     }
 
     private func detail(_ item: FileItem) -> String {

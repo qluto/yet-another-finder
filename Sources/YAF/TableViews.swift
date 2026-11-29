@@ -112,7 +112,7 @@ final class NameCell: NSTableCellView {
         super.init(frame: .zero)
         identifier = .init("nameCell")
         shelfMark.wantsLayer = true
-        shelfMark.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        shelfMark.layer?.backgroundColor = Theme.accent.cgColor
         shelfMark.layer?.cornerRadius = 1.5
         shelfMark.translatesAutoresizingMaskIntoConstraints = false
         shelfMark.isHidden = true
@@ -168,7 +168,7 @@ final class NameCell: NSTableCellView {
                 let lo = utf8.index(utf8.startIndex, offsetBy: r.lowerBound)
                 let hi = utf8.index(utf8.startIndex, offsetBy: r.upperBound)
                 let ns = NSRange(lo..<hi, in: row.display)
-                s.addAttributes([.foregroundColor: NSColor.controlAccentColor,
+                s.addAttributes([.foregroundColor: Theme.accentInk,
                                  .font: NSFont.systemFont(ofSize: 13, weight: .bold)], range: ns)
             }
         }

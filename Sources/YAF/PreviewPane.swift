@@ -14,7 +14,7 @@ final class PreviewCard: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 14
+        layer?.cornerRadius = Theme.cardRadius
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 1
@@ -22,9 +22,10 @@ final class PreviewCard: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() { // re-resolved on every appearance change
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer?.backgroundColor = NSColor(white: dark ? 1 : 0, alpha: dark ? 0.05 : 0.035).cgColor
-        layer?.borderColor = NSColor(white: dark ? 1 : 0, alpha: dark ? 0.08 : 0.06).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = Theme.raise.cgColor
+            layer?.borderColor = Theme.line.cgColor
+        }
     }
 }
 
