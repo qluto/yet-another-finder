@@ -45,6 +45,9 @@ enum SelfTest {
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-glass") {
             exit(glass(outDir: CommandLine.arguments.indices.contains(i + 1) ? CommandLine.arguments[i + 1] : nil) ? 0 : 1)
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-image"), CommandLine.arguments.count > i + 1 {
+            exit(imagePreview(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--selftest-panewidth") {
             if CommandLine.arguments.contains("--onscreen") { exit(paneWidthWalk() ? 0 : 1) }
             exit(paneWidth() && paneWidthWalk() ? 0 : 1)
@@ -922,5 +925,107 @@ enum SelfTest {
                "height=\(Int(c.floatingBarForTesting.frame.height))")
         check("with shelf")
         return ok
+    }
+
+    /// Still images: own view on a blurred backdrop (forge-neo-mobile style), fitted in the card,
+    /// small ones at actual size, undecodable ones handed to Quick Look; GIFs stay with Quick Look.
+    static func imagePreview(outDir: String) -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("yaf-img-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        try? fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        func png(_ name: String, _ w: Int, _ h: Int) {
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                               colors: [CGColor(red: 1, green: 0.45, blue: 0.1, alpha: 1), CGColor(red: 0.1, green: 0.6, blue: 0.9, alpha: 1)] as CFArray,
+                               locations: [0, 1])!
+            ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: w, y: h), options: [])
+            let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: root + "/" + name) as CFURL, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(d, ctx.makeImage()!, nil); CGImageDestinationFinalize(d)
+        }
+        png("a-wide.png", 1600, 1000)
+        png("b-small.png", 64, 48)
+        fm.createFile(atPath: root + "/c-broken.png", contents: Data("not an image".utf8))
+        fm.createFile(atPath: root + "/d-anim.gif", contents: Data("GIF89a".utf8))
+        let c = BrowserWindowController(path: root)
+        let window = c.window!
+        window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        func spin(_ t: Double) {
+            let end = Date().addingTimeInterval(t)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)); window.contentView!.layoutSubtreeIfNeeded() }
+        }
+        func waitLoaded() {
+            let t0 = Date()
+            while !c.preview.imagePreview.isLoaded && Date().timeIntervalSince(t0) < 3 { spin(0.02) }
+            spin(0.05)
+        }
+        var ok = true
+        func report(_ name: String, _ cond: Bool, _ detail: String) {
+            ok = ok && cond
+            print("  \(cond ? "ok" : "NG") \(name): \(detail)")
+        }
+        spin(0.3)
+        let iv = c.preview.imagePreview
+        let scale = window.backingScaleFactor
+        c.selectForTesting("a-wide.png"); c.applyPreviewForTesting(); waitLoaded()
+        report("PNG uses the image view", c.preview.content == .image(URL(fileURLWithPath: root + "/a-wide.png")) && iv.isLoaded, "\(c.preview.content)")
+        let r = iv.imageRect, box = iv.bounds.insetBy(dx: ImagePreviewView.inset, dy: ImagePreviewView.inset)
+        report("large image fits the card, aspect kept", box.contains(r) && abs(r.width / r.height - 1.6) < 0.02 && (abs(r.width - box.width) < 1 || abs(r.height - box.height) < 1),
+               "rect=\(r.integral) box=\(box.integral)")
+        snapshot(window, c.preview, outDir + "/image-wide.png")
+        c.selectForTesting("b-small.png"); c.applyPreviewForTesting(); waitLoaded()
+        let rs = iv.imageRect
+        report("small image at actual size", abs(rs.width - 64 / scale) < 1 && abs(rs.height - 48 / scale) < 1, "rect=\(rs.size) scale=\(scale)")
+        c.selectForTesting("c-broken.png"); c.applyPreviewForTesting()
+        let t0 = Date()
+        while c.preview.content != .file(URL(fileURLWithPath: root + "/c-broken.png")) && Date().timeIntervalSince(t0) < 3 { spin(0.02) }
+        report("undecodable image falls back to Quick Look", c.preview.content == .file(URL(fileURLWithPath: root + "/c-broken.png")), "\(c.preview.content)")
+        c.selectForTesting("a-wide.png"); c.applyPreviewForTesting(); waitLoaded()
+        report("back to a good image after a failure", iv.isLoaded && c.preview.content == .image(URL(fileURLWithPath: root + "/a-wide.png")), "\(c.preview.content)")
+        c.selectForTesting("d-anim.gif"); c.applyPreviewForTesting(); spin(0.1)
+        report("GIF stays with Quick Look", c.preview.content == .file(URL(fileURLWithPath: root + "/d-anim.gif")), "\(c.preview.content)")
+
+        // Speed: holding j over big PNGs (no subsampled decode) must not build a backlog.
+        let big = (0..<10).map { String(format: "e-big%02d.png", $0) }
+        for (i, name) in big.enumerated() { noisyPNG(root + "/" + name, 4000, 2500, seed: i) }
+        c.navigate(to: root, select: nil); spin(0.3)
+        let t1 = Date()
+        _ = ImagePreviewView.decodeForTesting(URL(fileURLWithPath: root + "/" + big[0]), maxPixels: 1024)
+        let single = Date().timeIntervalSince(t1)
+        for name in big { c.selectForTesting(name); c.applyPreviewForTesting(); spin(0.033) } // ~ key repeat
+        let last = URL(fileURLWithPath: root + "/" + big.last!)
+        let t2 = Date()
+        while !(iv.isLoaded && iv.url == last) && Date().timeIntervalSince(t2) < 10 { spin(0.005) }
+        let latency = Date().timeIntervalSince(t2)
+        report("holding j: last image shows without a backlog", iv.isLoaded && iv.url == last && latency < single * 2 + 0.06,
+               String(format: "%.0f ms after the last key (one decode = %.0f ms)", latency * 1000, single * 1000))
+        // Resting on an image prefetches its neighbors: the next one is there immediately.
+        c.selectForTesting(big[4]); c.applyPreviewForTesting()
+        let t3 = Date()
+        while !(iv.isLoaded && iv.url == URL(fileURLWithPath: root + "/" + big[4])) && Date().timeIntervalSince(t3) < 5 { spin(0.005) }
+        spin(single * 3 + 0.1) // time for the neighbors
+        c.selectForTesting(big[5]); c.applyPreviewForTesting()
+        report("next image is ready immediately (prefetched)", iv.isLoaded && iv.url == URL(fileURLWithPath: root + "/" + big[5]), "loaded=\(iv.isLoaded)")
+        c.selectForTesting(big[4]); c.applyPreviewForTesting()
+        report("previous image comes back from the cache", iv.isLoaded && iv.url == URL(fileURLWithPath: root + "/" + big[4]), "loaded=\(iv.isLoaded)")
+        return ok
+    }
+
+    /// A PNG that doesn't compress away (so decoding costs what a real photo PNG costs).
+    static func noisyPNG(_ path: String, _ w: Int, _ h: Int, seed: Int) {
+        var rng = UInt64(seed + 1) &* 0x9E3779B97F4A7C15
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17
+            bytes[i] = UInt8(truncatingIfNeeded: rng); bytes[i + 1] = UInt8(truncatingIfNeeded: rng >> 8)
+            bytes[i + 2] = UInt8(truncatingIfNeeded: (i / 4) % w); bytes[i + 3] = 255
+        }
+        let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(d, ctx.makeImage()!, nil); CGImageDestinationFinalize(d)
     }
 }

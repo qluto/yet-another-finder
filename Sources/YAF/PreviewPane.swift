@@ -58,6 +58,7 @@ final class PreviewPane: NSView {
     enum Content: Equatable {
         case none
         case file(URL)
+        case image(URL)    // still image on its own blurred backdrop
         case directory        // size mode (treemap)
         case overview(String) // folder overview (default)
         case tiles(String) // folder path
@@ -84,6 +85,16 @@ final class PreviewPane: NSView {
         return h
     }()
     lazy var textPreview = TextPreviewView(frame: bounds)
+    /// Images next to the one being shown, decoded ahead so j/k lands on a ready image.
+    var imageNeighbors: [URL] = []
+    lazy var imagePreview: ImagePreviewView = {
+        let v = ImagePreviewView(frame: bounds)
+        v.onFailure = { [weak self] url in // undecodable: let Quick Look try
+            guard let self, self.content == .image(url) else { return }
+            self.show(.file(url))
+        }
+        return v
+    }()
     private let messageLabel: NSTextField = {
         let l = NSTextField(wrappingLabelWithString: "")
         l.alignment = .center
@@ -109,6 +120,10 @@ final class PreviewPane: NSView {
             ql = v
             install(v)
             v.previewItem = url as NSURL // only after it is attached and active
+            return
+        case .image(let url):
+            if imagePreview.superview !== card { install(imagePreview) }
+            imagePreview.load(url, neighbors: imageNeighbors)
             return
         case .directory:
             target = vizHost

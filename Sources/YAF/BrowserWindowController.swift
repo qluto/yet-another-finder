@@ -907,6 +907,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
                 preview.show(.text(r.item.path))
                 preview.textPreview.load(path: r.item.path, format: format, force: forcedRender.contains(r.item.path))
             }
+        } else if ImagePreviewView.handles(r.item.url) {
+            let i = table.selectedRow
+            preview.imageNeighbors = [i + 1, i - 1, i + 2].compactMap { j in
+                guard j >= 0, j < rows.count, !rows[j].item.isDataless, ImagePreviewView.handles(rows[j].item.url) else { return nil }
+                return rows[j].item.url
+            }
+            preview.show(.image(r.item.url))
         } else {
             preview.show(.file(r.item.url))
         }
