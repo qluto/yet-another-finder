@@ -143,6 +143,45 @@ public enum L {
     public static var sizeAxis: String { t("サイズ", "Size") }
     public static var recentFiles: String { t("最近変更されたファイル", "Recently modified") }
 
+    // MARK: Folder overview
+    public static func badge(_ b: FolderProfile.Badge) -> String {
+        switch b {
+        case .git: "git"
+        case .swiftPackage: t("Swift パッケージ", "Swift package")
+        case .xcode: "Xcode"
+        case .node: "Node.js"
+        case .python: "Python"
+        case .rust: "Rust"
+        case .go: "Go"
+        case .ruby: "Ruby"
+        case .docker: "Docker"
+        }
+    }
+    public static func overviewCounts(folders: Int, files: Int) -> String {
+        lang == .ja ? "フォルダ \(num(folders)) · ファイル \(num(files))" : "\(en(folders, "folder", "folders")) · \(en(files, "file", "files"))"
+    }
+    public static func below(_ files: Int, _ size: String) -> String {
+        lang == .ja ? "（配下 \(num(files)) ファイル · \(size)）" : "(\(en(files, "file", "files")) below · \(size))"
+    }
+    public static var belowCounting: String { t("（配下を集計中…）", "(counting…)") }
+    /// Partial totals while the index is still being built.
+    public static func belowPartial(_ files: Int) -> String {
+        lang == .ja ? "（配下を集計中… \(num(files)) ファイル〜）" : "(counting… \(num(files))+ files)"
+    }
+    public static func andMore(_ n: Int) -> String { lang == .ja ? "… ほか \(num(n)) 件" : "… and \(num(n)) more" }
+    public static func childFiles(_ n: Int) -> String { lang == .ja ? "\(num(n)) ファイル" : en(n, "file", "files") }
+    public static func updated(_ when: String) -> String { t("更新: \(when)", "Updated \(when)") }
+    public static var recentChanges: String { t("最近の変更", "Recent changes") }
+    public static var byCount: String { t("（件数）", "(by count)") }
+    public static var cloudOnlyFolder: String {
+        t("クラウドのみ・未走査（ダウンロードを避けるため中身を読みません）", "Cloud only — not scanned (contents aren't read to avoid downloading)")
+    }
+    public static var noAccess: String { t("アクセス権がありません", "No permission to read this folder") }
+    public static func sizeBreakdown(_ total: String) -> String {
+        t("サイズの内訳 · \(total)（索引対象のみ）", "Size breakdown · \(total) (indexed files only)")
+    }
+    public static var noRecentFiles: String { t("ファイルがありません", "No files") }
+
     // MARK: Photo tiles
     public static func photos(_ n: Int) -> String { lang == .ja ? "\(num(n)) 枚" : en(n, "photo", "photos") }
     public static var loading: String { t("読み込み中…", "Loading…") }

@@ -57,6 +57,8 @@ public struct DirectoryStats: Sendable {
         public var files: Int
         public let isDirectory: Bool
         public var dominantKind: FileKind
+        /// Newest modification time of any file inside (or of the file itself).
+        public var newest: Int64 = 0
     }
     public struct KindTotal: Sendable, Identifiable {
         public var id: FileKind { kind }
@@ -82,7 +84,7 @@ public struct DirectoryStats: Sendable {
     /// One pass over the entries under `scope` (relative path, "" = root).
     public static func compute(snapshot: FileIndex.Snapshot, scope: String, recentLimit: Int = 8) -> DirectoryStats {
         let prefix: [UInt8] = scope.isEmpty ? [] : Array(scope.precomposedStringWithCanonicalMapping.utf8) + [UInt8(ascii: "/")]
-        struct Acc { var bytes: Int64 = 0; var files = 0; var isDir = false; var kindBytes: [FileKind: Int64] = [:] }
+        struct Acc { var bytes: Int64 = 0; var files = 0; var isDir = false; var kindBytes: [FileKind: Int64] = [:]; var newest: Int64 = 0 }
         var children: [String: Acc] = [:]
         var kinds: [FileKind: KindTotal] = [:]
         var recent: [Recent] = []
@@ -112,6 +114,7 @@ public struct DirectoryStats: Sendable {
                     kinds[kind]!.files += 1
                     var acc = children[childName, default: Acc()]
                     acc.bytes += size; acc.files += 1
+                    acc.newest = max(acc.newest, chunk.mtimes[i])
                     if !isTopLevel { acc.isDir = true }
                     acc.kindBytes[kind, default: 0] += size
                     children[childName] = acc
@@ -131,7 +134,7 @@ public struct DirectoryStats: Sendable {
         if recent.count > recentLimit { recent.removeLast(recent.count - recentLimit) }
         let childList = children.map { name, a in
             Child(name: name, bytes: a.bytes, files: a.files, isDirectory: a.isDir,
-                  dominantKind: a.kindBytes.max { $0.value < $1.value }?.key ?? .other)
+                  dominantKind: a.kindBytes.max { $0.value < $1.value }?.key ?? .other, newest: a.newest)
         }.sorted { $0.bytes > $1.bytes }
         return DirectoryStats(children: childList, kinds: kinds.values.sorted { $0.bytes > $1.bytes },
                               recent: recent, totalBytes: total, fileCount: files, dirCount: dirs,

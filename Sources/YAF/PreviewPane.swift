@@ -14,7 +14,8 @@ final class PreviewPane: NSView {
     enum Content: Equatable {
         case none
         case file(URL)
-        case directory
+        case directory        // size mode (treemap)
+        case overview(String) // folder overview (default)
         case tiles(String) // folder path
         case text(String)  // file path rendered by TextPreviewView
         case message(String)
@@ -32,6 +33,12 @@ final class PreviewPane: NSView {
         return h
     }()
     lazy var tileGrid = TileGridView(frame: bounds)
+    let overviewModel = OverviewModel()
+    private lazy var overviewHost: NSHostingView<OverviewView> = {
+        let h = NSHostingView(rootView: OverviewView(model: overviewModel))
+        h.sizingOptions = [] // never let content push the pane width
+        return h
+    }()
     lazy var textPreview = TextPreviewView(frame: bounds)
     private let messageLabel: NSTextField = {
         let l = NSTextField(wrappingLabelWithString: "")
@@ -63,6 +70,8 @@ final class PreviewPane: NSView {
             target = vizHost
         case .tiles:
             target = tileGrid
+        case .overview:
+            target = overviewHost
         case .text:
             target = textPreview
         case .message(let s):

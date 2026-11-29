@@ -8,6 +8,9 @@ import YAFCore
 @MainActor
 enum SelfTest {
     static func runIfRequested() {
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-overview"), CommandLine.arguments.count > i + 1 {
+            exit(overview(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-language"), CommandLine.arguments.count > i + 1 {
             exit(language(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
         }
@@ -530,7 +533,8 @@ enum SelfTest {
         }
         var ok = true
         let states: [(String, () -> Void)] = [
-            ("folder list + treemap", { c.selectForTesting("src") }),
+            ("folder overview", { c.selectForTesting("src"); c.applyPreviewForTesting() }),
+            ("size mode (treemap)", { c.selectForTesting("src"); c.applyPreviewForTesting(); c.perform(.toggleVizMode) }),
             ("markdown preview", { c.selectForTesting("notes.md") }),
             ("large file notice", { c.selectForTesting("big.log") }),
             ("photo tiles", { c.selectForTesting("photos") }),
@@ -559,6 +563,108 @@ enum SelfTest {
                 window.contentView!.cacheDisplay(in: window.contentView!.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: outDir + "/lang-\(lang.rawValue).png"))
             }
+        }
+        return ok
+    }
+
+    /// Folder overview: badges, children in list order, two-stage filling, v cycling, shapes,
+    /// and stage-1 latency (what you see while holding j).
+    static func overview(outDir: String) -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("yaf-ov-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        func file(_ p: String, _ text: String = "x") {
+            try? fm.createDirectory(atPath: ((root + "/" + p) as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            fm.createFile(atPath: root + "/" + p, contents: Data(text.utf8))
+        }
+        file("proj/Package.swift"); file("proj/README.md", "# Proj"); file("proj/Sources/App/main.swift")
+        file("proj/Tests/AppTests/t.swift"); file("proj/.git/HEAD", "ref: refs/heads/main\n")
+        file("containers/a/1.txt"); file("containers/b/2.txt"); file("containers/c/3.txt")
+        try? fm.createDirectory(atPath: root + "/empty", withIntermediateDirectories: true)
+        for i in 0..<30 { file(String(format: "many/file%02d.txt", i)) }
+        for i in 0..<6 {
+            let ctx = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.4, blue: CGFloat(i) / 6, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+            try? fm.createDirectory(atPath: root + "/photos", withIntermediateDirectories: true)
+            let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: root + "/photos/p\(i).png") as CFURL, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(d, ctx.makeImage()!, nil); CGImageDestinationFinalize(d)
+        }
+        let c = BrowserWindowController(path: root)
+        let window = c.window!
+        window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        let ov = c.preview.overviewModel
+        func spin(_ t: Double) {
+            let end = Date().addingTimeInterval(t)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)); window.contentView!.layoutSubtreeIfNeeded() }
+        }
+        spin(0.5) // index the temp tree
+        var ok = true
+        func report(_ name: String, _ cond: Bool, _ detail: String) {
+            ok = ok && cond
+            print("  \(cond ? "ok" : "NG") \(name): \(detail)")
+        }
+        func select(_ name: String) -> Double {
+            c.selectForTesting(name)
+            return c.applyPreviewForTesting()
+        }
+        // Code project
+        var stage1 = select("proj")
+        let listed = DirectoryListing.list(root + "/proj", includeHidden: false).items.map(\.name)
+        report("project badges (stage 1)", ov.profile?.badges == [.git, .swiftPackage], "\(ov.profile?.badges ?? [])")
+        report("children in list order", ov.children.map(\.name) == listed, ov.children.map(\.name).joined(separator: " "))
+        report("direct counts exclude hidden .git", ov.profile?.folders == 2 && ov.profile?.files == 2, "\(ov.profile?.folders ?? -1) folders, \(ov.profile?.files ?? -1) files")
+        report("stage 1 is fast", stage1 < 0.01, String(format: "%.2f ms", stage1 * 1000))
+        let t0 = Date()
+        while ov.stats == nil && Date().timeIntervalSince(t0) < 2 { spin(0.005) }
+        let stage2 = Date().timeIntervalSince(t0)
+        report("stage 2 fills stats + branch", ov.stats != nil && ov.branch == "main" && ov.childInfo["Sources"]?.files == 1,
+               String(format: "%.0f ms, branch=%@, Sources=%d files", stage2 * 1000, ov.branch ?? "nil", ov.childInfo["Sources"]?.files ?? -1))
+        snapshot(window, c.preview, outDir + "/overview-project.png")
+        // v cycle on a non-photo folder: overview → size → overview (no tiles without media)
+        c.perform(.toggleVizMode)
+        let m1 = c.preview.content
+        c.perform(.toggleVizMode)
+        let m2 = c.preview.content
+        report("v cycles overview → size → overview", m1 == .directory && m2 == .overview(root + "/proj"), "\(m1) → \(m2)")
+        // Photos: tiles by default; v → overview → size → tiles
+        _ = select("photos")
+        let p0 = c.preview.content
+        c.perform(.toggleVizMode); let p1 = c.preview.content
+        c.perform(.toggleVizMode); let p2 = c.preview.content
+        c.perform(.toggleVizMode); let p3 = c.preview.content
+        report("photo folder: tiles → overview → size → tiles",
+               p0 == .tiles(root + "/photos") && p1 == .overview(root + "/photos") && p2 == .directory && p3 == .tiles(root + "/photos"),
+               "\(p0) → \(p1) → \(p2) → \(p3)")
+        // Shapes
+        stage1 = select("containers")
+        report("folder of folders", ov.profile?.shape == .folderOfFolders, "\(String(describing: ov.profile?.shape))")
+        _ = select("empty")
+        report("empty folder", ov.profile?.shape == .empty, "\(String(describing: ov.profile?.shape))")
+        _ = select("many")
+        report("children list keeps all 30 for 'and N more'", ov.children.count == 30, "\(ov.children.count)")
+        // Tab: current folder itself → no children block (the list shows them)
+        c.perform(.nextVisualization); _ = c.applyPreviewForTesting()
+        report("tab hides children block", ov.showChildren == false && c.preview.content == .overview(root), "showChildren=\(ov.showChildren)")
+        c.perform(.nextVisualization)
+        // Holding j: stage-1 cost across all rows
+        var worst = 0.0
+        for name in ["containers", "empty", "many", "photos", "proj"] { worst = max(worst, select(name)) }
+        report("worst stage-1 while moving", worst < 0.015, String(format: "%.2f ms", worst * 1000))
+        // Real folder snapshot (read-only)
+        let real = (("~/dev/projects" as NSString).expandingTildeInPath as String)
+        if fm.fileExists(atPath: real + "/yet-another-finder") {
+            let rc = BrowserWindowController(path: real)
+            rc.window!.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+            rc.window!.appearance = NSAppearance(named: .darkAqua)
+            let end = Date().addingTimeInterval(8)
+            while Date() < end && rc.preview.overviewModel.stats?.complete != true {
+                rc.selectForTesting("yet-another-finder"); rc.applyPreviewForTesting()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            }
+            snapshot(rc.window!, rc.preview, outDir + "/overview-real.png")
         }
         return ok
     }

@@ -51,6 +51,9 @@ import Testing
                      L.lossySuffix, L.reason(.tooLarge(bytes: 2_000_000)), L.reason(.longLine(chars: 9000)),
                      L.suppressedBanner(.tooManyLines(total: 2, max: 1), shownLines: 1)]
             s += FileKind.allCases.map(L.kind)
+            s += FolderProfile.Badge.allCases.map(L.badge)
+            s += [L.overviewCounts(folders: 2, files: 1), L.below(3, "1 KB"), L.belowCounting, L.belowPartial(5), L.andMore(4), L.childFiles(2),
+                  L.updated("now"), L.recentChanges, L.byCount, L.cloudOnlyFolder, L.noAccess, L.noRecentFiles, L.sizeBreakdown("1 MB")]
             return s
         }
         var en: [String] = [], ja: [String] = []
@@ -61,7 +64,8 @@ import Testing
             #expect(!hasJapanese(e), "English text contains Japanese: \(e)")
         }
         // Japanese side must actually be Japanese for prose entries (not left in English by mistake).
-        #expect(ja.filter(hasJapanese).count >= ja.count - 2)
+        // (badges like "git" / "Xcode" are proper nouns and stay as-is in Japanese)
+        #expect(ja.filter(hasJapanese).count >= ja.count - 2 - 8)
     }
 
     @Test func changeNotifies() {

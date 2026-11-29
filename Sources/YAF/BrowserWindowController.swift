@@ -48,7 +48,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     /// Text files the user asked to render despite their size (`r`).
     private var forcedRender: Set<String> = []
     /// Per-folder manual choice made with `v`; absent = decide from contents.
-    private var vizModeOverride: [String: Bool] = [:] // path → prefers tiles
+    /// Folder preview modes, cycled with `v`. Default: tiles for photo folders, else overview.
+    enum VizMode: CaseIterable { case overview, size, tiles }
+    private var vizModeOverride: [String: VizMode] = [:]
+    private var lastVizMode: [String: VizMode] = [:]
 
     private let indexer = IndexManager()
     private let searchQueue = DispatchQueue(label: "yaf.search", qos: .userInteractive)
@@ -262,6 +265,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         preview.textPreview.refreshLabels()
         preview.tileGrid.updateHeader()
         preview.vizModel.languageTick += 1
+        preview.overviewModel.languageTick += 1
         if case .message = preview.content, selectedRow?.item.isDataless == true { applyPreview() }
     }
 
@@ -292,6 +296,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     /// Self-test hook: move the cursor to a named row (and let the preview update).
     func selectForTesting(_ name: String) {
         if let i = rows.firstIndex(where: { $0.item.name == name }) { select(row: i) }
+    }
+    /// Self-test hook: run the (normally debounced) preview update now; returns its duration.
+    @discardableResult
+    func applyPreviewForTesting() -> Double {
+        previewWork?.cancel()
+        let t0 = Date()
+        applyPreview()
+        return Date().timeIntervalSince(t0)
     }
     func beginSearchForTesting(_ q: String) {
         perform(.beginSearch)
@@ -408,11 +420,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             }
         case .toggleVizMode:
             guard let target = vizTarget() else { return }
-            if case .tiles(let p) = preview.content, p == target.path {
-                vizModeOverride[target.path] = false
-            } else {
-                vizModeOverride[target.path] = true
-            }
+            // overview → size → tiles (tiles only if the folder has photos/videos) → overview …
+            let current = lastVizMode[target.path] ?? .overview
+            var next = VizMode.allCases[(VizMode.allCases.firstIndex(of: current)! + 1) % VizMode.allCases.count]
+            if next == .tiles, !(lastHasMedia[target.path] ?? false) { next = .overview }
+            vizModeOverride[target.path] = next
             applyPreview()
         }
     }
@@ -561,6 +573,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         if mode == .search && !query.isEmpty { runSearch() }
         refreshDirSizes(force: false)
         if case .directory = preview.content { refreshViz(force: false) }
+        if case .overview = preview.content { refreshViz(force: false) }
     }
 
     private func updateIndexLabel() {
@@ -604,11 +617,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func vizTarget() -> (path: String, title: String)? {
-        if showFolderViz { return (currentPath, (currentPath as NSString).abbreviatingWithTildeInPath) }
+    private func vizTarget() -> (path: String, title: String, item: FileItem?)? {
+        if showFolderViz { return (currentPath, (currentPath as NSString).abbreviatingWithTildeInPath, nil) }
         guard let r = selectedRow, r.item.isDirectory, !r.item.isPackage else { return nil }
-        return (r.item.path, (r.item.path as NSString).abbreviatingWithTildeInPath)
+        return (r.item.path, (r.item.path as NSString).abbreviatingWithTildeInPath, r.item)
     }
+    private var lastHasMedia: [String: Bool] = [:]
 
     private func refreshViz(force: Bool) {
         guard let target = vizTarget(), let index = indexer.index,
@@ -618,20 +632,83 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         statsGen += 1
         let gen = statsGen
         let model = preview.vizModel
+        let overview = preview.overviewModel
         if force {
             model.title = target.title
             model.stats = nil
         }
+        let path = target.path
         statsQueue.async { [weak self] in
+            // Stage 2: index aggregates (counts, composition, recent) + git branch (tiny file read).
             let stats = DirectoryStats.compute(snapshot: snap, scope: scope)
+            let branch = GitInfo.branch(inFolder: path)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.statsGen == gen else { return }
                     model.title = target.title
                     model.stats = stats
                     model.indexedEntries = snap.entryCount
+                    if case .overview(let p) = self.preview.content, p == path {
+                        overview.stats = stats
+                        overview.childInfo = Dictionary(stats.children.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+                        overview.branch = branch
+                    }
                 }
             }
+        }
+    }
+
+    /// Folder preview. Stage 1 (here, synchronous): one listing (hidden entries included, for marker
+    /// files like .git) → badges, counts and children. Stage 2 (refreshViz, background): index stats.
+    private func showFolder(_ target: (path: String, title: String, item: FileItem?)) {
+        let ov = preview.overviewModel
+        func resetOverview(_ state: OverviewModel.State) {
+            if case .overview(let p) = preview.content, p == target.path {} else {
+                ov.stats = nil; ov.childInfo = [:]; ov.branch = nil
+            }
+            ov.title = target.title
+            ov.state = state
+            ov.showChildren = target.path != currentPath // the list already shows the current folder
+        }
+        // Never list a cloud-only folder: that would materialize it.
+        if target.item?.isDataless == true {
+            resetOverview(.cloudOnly)
+            ov.profile = nil; ov.children = []
+            lastVizMode[target.path] = .overview
+            preview.show(.overview(target.path))
+            return
+        }
+        let (all, err) = DirectoryListing.list(target.path, includeHidden: true)
+        if err != 0 {
+            resetOverview(.noAccess)
+            ov.profile = nil; ov.children = []
+            lastVizMode[target.path] = .overview
+            preview.show(.overview(target.path))
+            return
+        }
+        let visible = includeHidden ? all : all.filter { !$0.isHidden }
+        let hasMedia = visible.contains(where: \.isVisualMedia)
+        lastHasMedia[target.path] = hasMedia
+        var mode = vizModeOverride[target.path] ?? (FolderPresentation.prefersTiles(visible) ? .tiles : .overview)
+        if mode == .tiles && !hasMedia { mode = .overview }
+        lastVizMode[target.path] = mode
+        switch mode {
+        case .tiles:
+            preview.tileGrid.show(items: visible.filter(\.isVisualMedia), title: target.title)
+            preview.show(.tiles(target.path))
+            // Browsing the shown folder itself: keep the grid on the list cursor.
+            preview.tileGrid.highlight(path: target.path == currentPath ? selectedRow?.item.path : nil)
+        case .size:
+            preview.show(.directory)
+            refreshViz(force: true)
+        case .overview:
+            resetOverview(.normal)
+            ov.profile = FolderProfile.detect(all, includeHidden: includeHidden)
+            ov.children = visible
+            // "Updated" right away from the listing (newest direct child); the index refines it later.
+            ov.folderMTime = max(target.item?.mtime ?? 0, visible.map(\.mtime).max() ?? 0)
+            preview.show(.overview(target.path))
+            refreshViz(force: true)
         }
     }
 
@@ -650,16 +727,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private func applyPreview() {
         if let target = vizTarget() {
-            let listing = target.path == currentPath ? items : DirectoryListing.list(target.path, includeHidden: includeHidden).items
-            if vizModeOverride[target.path] ?? FolderPresentation.prefersTiles(listing) {
-                preview.tileGrid.show(items: listing.filter(\.isVisualMedia), title: target.title)
-                preview.show(.tiles(target.path))
-                // Browsing the shown folder itself: keep the grid on the list cursor.
-                preview.tileGrid.highlight(path: target.path == currentPath ? selectedRow?.item.path : nil)
-            } else {
-                preview.show(.directory)
-                refreshViz(force: true)
-            }
+            showFolder(target)
             return
         }
         guard let r = selectedRow else { preview.show(.none); return }
