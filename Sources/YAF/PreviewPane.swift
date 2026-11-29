@@ -8,9 +8,52 @@ final class PassiveQLView: QLPreviewView {
     override var acceptsFirstResponder: Bool { false }
 }
 
+/// Rounded surface the preview sits on. It is content, not chrome, so it is a plain fill rather
+/// than glass (glass belongs to the floating controls above the content).
+final class PreviewCard: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 14
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { // re-resolved on every appearance change
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        layer?.backgroundColor = NSColor(white: dark ? 1 : 0, alpha: dark ? 0.05 : 0.035).cgColor
+        layer?.borderColor = NSColor(white: dark ? 1 : 0, alpha: dark ? 0.08 : 0.06).cgColor
+    }
+}
+
 /// Right-hand pane: Quick Look for files, size/kind visualization for folders.
 @MainActor
 final class PreviewPane: NSView {
+    /// What is shown lives inside this card, inset from the pane's edges.
+    let card = PreviewCard()
+    private var cardBottom: NSLayoutConstraint!
+    /// Room left below the card for the floating bar at the bottom of the window.
+    var bottomInset: CGFloat {
+        get { -cardBottom.constant }
+        set { cardBottom.constant = -newValue }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(card)
+        cardBottom = card.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            card.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            card.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            cardBottom,
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
     enum Content: Equatable {
         case none
         case file(URL)
@@ -56,11 +99,11 @@ final class PreviewPane: NSView {
         let target: NSView
         switch new {
         case .file(let url):
-            if let v = ql, v.superview === self {
+            if let v = ql, v.superview === card {
                 v.previewItem = url as NSURL
                 return
             }
-            let v = PassiveQLView(frame: bounds, style: .normal)!
+            let v = PassiveQLView(frame: card.bounds, style: .normal)!
             v.autostarts = true
             ql = v
             install(v)
@@ -81,7 +124,7 @@ final class PreviewPane: NSView {
             messageLabel.stringValue = ""
             target = messageLabel
         }
-        if target.superview !== self { install(target) }
+        if target.superview !== card { install(target) }
     }
 
     private func install(_ target: NSView) {
@@ -89,21 +132,21 @@ final class PreviewPane: NSView {
             v.close()
             ql = nil
         }
-        subviews.forEach { $0.removeFromSuperview() }
+        card.subviews.forEach { $0.removeFromSuperview() }
         target.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(target)
+        card.addSubview(target)
         if target === messageLabel {
             NSLayoutConstraint.activate([
-                target.centerYAnchor.constraint(equalTo: centerYAnchor),
-                target.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
-                target.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
+                target.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+                target.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 24),
+                target.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -24),
             ])
         } else {
             NSLayoutConstraint.activate([
-                target.topAnchor.constraint(equalTo: topAnchor),
-                target.bottomAnchor.constraint(equalTo: bottomAnchor),
-                target.leadingAnchor.constraint(equalTo: leadingAnchor),
-                target.trailingAnchor.constraint(equalTo: trailingAnchor),
+                target.topAnchor.constraint(equalTo: card.topAnchor),
+                target.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+                target.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                target.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             ])
         }
     }

@@ -67,6 +67,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     let shelfStore: ShelfStore
     let shelfBar = ShelfBar()
     private let shelfZone = ShelfDropZone()
+    /// Floating glass capsule at the bottom: shelf strip + search/status bar. Content runs under it.
+    private let bottomGlass = NSGlassEffectView()
+    static let barMargin: CGFloat = 10
+    static let barHeight: CGFloat = 34
+    static let shelfStripHeight: CGFloat = 48
     private var shelfHeight: NSLayoutConstraint!
     private var shelvedPaths: Set<String> = []
     private var dropHover = false
@@ -86,6 +91,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     let searchField = NSTextField()
     let preview = PreviewPane() // internal for SelfTest
     private(set) var split: NSSplitView!
+    private var listScroll: NSScrollView!
     private var previewWidth: NSLayoutConstraint!
     static let previewWidthKey = "YAFPreviewWidth"
     static let minListWidth: CGFloat = 360
@@ -145,9 +151,24 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         indexLabel.textColor = .secondaryLabelColor
         indexLabel.alignment = .right
 
-        let header = NSStackView(views: [pathLabel, indexLabel])
-        header.orientation = .horizontal
-        header.edgeInsets = NSEdgeInsets(top: 0, left: 80, bottom: 0, right: 14)
+        // Path + index state in a glass pill beside the traffic lights (the toolbar layer).
+        let headerRow = NSStackView(views: [pathLabel, indexLabel])
+        headerRow.orientation = .horizontal
+        headerRow.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        let headerGlass = NSGlassEffectView()
+        headerGlass.cornerRadius = 13
+        headerGlass.contentView = headerRow
+        let header = NSView()
+        header.addSubview(headerGlass)
+        for (v, parent) in [(headerGlass, header), (headerRow, headerGlass)] as [(NSView, NSView)] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                v.topAnchor.constraint(equalTo: parent.topAnchor, constant: parent === header ? 3 : 0),
+                v.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: parent === header ? -3 : 0),
+                v.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: parent === header ? 80 : 0),
+                v.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: parent === header ? -Self.barMargin : 0),
+            ])
+        }
 
         // Table
         table.headerView = NSTableHeaderView()
@@ -155,6 +176,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         table.rowHeight = 24
         table.intercellSpacing = NSSize(width: 6, height: 0)
         table.usesAlternatingRowBackgroundColors = false
+        table.backgroundColor = .clear // the list sits on the window background
         table.allowsMultipleSelection = false
         table.allowsTypeSelect = false
         table.focusRingType = .none
@@ -179,6 +201,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         preview.textPreview.onForceRender = { [weak self] in self?.perform(.forceRender) }
 
         let scroll = NSScrollView()
+        listScroll = scroll
+        scroll.automaticallyAdjustsContentInsets = false // bottom inset is ours (floating bar)
         table.autoresizingMask = [.width]
         scroll.documentView = table
         scroll.hasHorizontalScroller = false
@@ -191,7 +215,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             MainActor.assumeIsolated { self?.fitColumns() }
         }
 
-        let split = NSSplitView()
+        let split = GapSplitView()
         self.split = split
         split.isVertical = true
         split.dividerStyle = .thin
@@ -227,8 +251,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         bottom.orientation = .horizontal
         bottom.spacing = 6
         bottom.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
-        let bottomBox = NSVisualEffectView()
-        bottomBox.material = .titlebar
+        let bottomBox = NSView()
         bottomBox.addSubview(bottom)
         bottom.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -258,7 +281,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         shelfZone.ignoreSource = shelfBar
         shelfZone.onHover = { [weak self] on in self?.dropHover = on; self?.renderShelf() }
         shelfZone.onDrop = { [weak self] urls in self?.shelve(urls: urls) }
-        for v in [header, split, shelfZone] as [NSView] {
+        bottomGlass.cornerRadius = Self.barHeight / 2
+        bottomGlass.contentView = shelfZone
+        for v in [header, split, bottomGlass] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }
@@ -270,12 +295,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             split.topAnchor.constraint(equalTo: header.bottomAnchor),
             split.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             split.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            split.bottomAnchor.constraint(equalTo: shelfZone.topAnchor),
-            shelfZone.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            shelfZone.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            shelfZone.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            bottomBox.heightAnchor.constraint(equalToConstant: 34),
+            split.bottomAnchor.constraint(equalTo: content.bottomAnchor), // runs under the floating bar
+            bottomGlass.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.barMargin),
+            bottomGlass.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.barMargin),
+            bottomGlass.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.barMargin),
+            shelfZone.topAnchor.constraint(equalTo: bottomGlass.topAnchor),
+            shelfZone.bottomAnchor.constraint(equalTo: bottomGlass.bottomAnchor),
+            shelfZone.leadingAnchor.constraint(equalTo: bottomGlass.leadingAnchor),
+            shelfZone.trailingAnchor.constraint(equalTo: bottomGlass.trailingAnchor),
+            bottomBox.heightAnchor.constraint(equalToConstant: Self.barHeight),
         ])
+        updateBarClearance(shelfVisible: false)
         if ProcessInfo.processInfo.environment["YAF_DEBUG_WIDTH"] != nil {
             // Debug aid: log every preview-pane width change with what it was showing.
             preview.postsFrameChangedNotifications = true
@@ -968,6 +998,11 @@ extension BrowserWindowController: NSTextFieldDelegate {
 
 // MARK: - Split view
 
+/// The panes are separated by a gap (the preview is an inset card), not a drawn line.
+final class GapSplitView: NSSplitView {
+    override var dividerColor: NSColor { .clear }
+}
+
 extension BrowserWindowController: NSSplitViewDelegate {
     /// Called while the user drags the divider: move our width constraint along with it.
     func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
@@ -1025,9 +1060,21 @@ extension BrowserWindowController {
         }
         let visible = !shelf.isEmpty || prompt != nil
         shelfBar.isHidden = !visible
-        shelfHeight.constant = visible ? 48 : 0
+        shelfHeight.constant = visible ? Self.shelfStripHeight : 0
+        bottomGlass.tintColor = visible ? NSColor.controlAccentColor.withAlphaComponent(0.12) : nil
+        updateBarClearance(shelfVisible: visible)
         shelfBar.render(shelf: shelf, measure: shelfStore.measure, prompt: prompt)
     }
+
+    /// Keeps the last row and the preview card clear of the floating bar (its height is known:
+    /// the bar plus the shelf strip when shown).
+    private func updateBarClearance(shelfVisible: Bool) {
+        let clearance = Self.barMargin + Self.barHeight + (shelfVisible ? Self.shelfStripHeight : 0) + 6
+        listScroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: clearance, right: 0)
+        listScroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: clearance, right: 0)
+        preview.bottomInset = clearance
+    }
+    var floatingBarForTesting: NSView { bottomGlass }
 
     /// Files dropped from another app.
     func shelve(urls: [URL]) {

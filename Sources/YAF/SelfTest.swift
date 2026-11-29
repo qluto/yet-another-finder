@@ -42,6 +42,9 @@ enum SelfTest {
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-tiles"), CommandLine.arguments.count > i + 2 {
             exit(tiles(dir: CommandLine.arguments[i + 1], out: CommandLine.arguments[i + 2]) ? 0 : 1)
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-glass") {
+            exit(glass(outDir: CommandLine.arguments.indices.contains(i + 1) ? CommandLine.arguments[i + 1] : nil) ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--selftest-panewidth") {
             if CommandLine.arguments.contains("--onscreen") { exit(paneWidthWalk() ? 0 : 1) }
             exit(paneWidth() && paneWidthWalk() ? 0 : 1)
@@ -863,6 +866,57 @@ enum SelfTest {
         report("X empties and hides the bar", store.shelf.isEmpty && c.shelfBar.isHidden, "")
         report("nothing to undo", { c.perform(.undo); return c.statusTextForTesting == L.nothingToUndo }(), c.statusTextForTesting)
         _ = c2
+        return ok
+    }
+
+    /// Floating glass bar: the list runs under it, yet the last row and the preview card stay
+    /// clear of it, with and without the shelf strip. (Glass itself can't be captured off screen:
+    /// cacheDisplay draws it as an opaque fill, so this checks geometry, not pixels.)
+    static func glass(outDir: String?) -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("yaf-glass-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        try? fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        for i in 0..<80 { fm.createFile(atPath: root + String(format: "/f%02d.txt", i), contents: Data("x".utf8)) }
+        let store = ShelfStore(defaultsKey: nil)
+        let c = BrowserWindowController(path: root, shelf: store)
+        let window = c.window!
+        window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+        func spin(_ t: Double = 0.3) {
+            let end = Date().addingTimeInterval(t)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)); window.contentView!.layoutSubtreeIfNeeded() }
+        }
+        var ok = true
+        func report(_ name: String, _ cond: Bool, _ detail: String) {
+            ok = ok && cond
+            print("  \(cond ? "ok" : "NG") \(name): \(detail)")
+        }
+        func inWindow(_ v: NSView, _ r: NSRect) -> NSRect { v.convert(r, to: nil) }
+        func check(_ label: String) {
+            let bar = inWindow(c.floatingBarForTesting, c.floatingBarForTesting.bounds)
+            let list = inWindow(c.split.subviews[0], c.split.subviews[0].bounds)
+            report("\(label): list runs under the bar", list.minY <= bar.minY, "list.minY=\(Int(list.minY)) bar=\(Int(bar.minY))…\(Int(bar.maxY))")
+            c.selectForTesting("f79.txt"); spin(0.2)
+            let row = inWindow(c.table, c.table.rect(ofRow: 79))
+            let clip = inWindow(c.table.enclosingScrollView!.contentView, c.table.enclosingScrollView!.contentView.bounds)
+            report("\(label): last row visible above the bar", row.minY >= bar.maxY - 0.5 && row.maxY <= clip.maxY + 0.5,
+                   "row=\(Int(row.minY))…\(Int(row.maxY)) bar.maxY=\(Int(bar.maxY))")
+            let card = inWindow(c.preview.card, c.preview.card.bounds)
+            report("\(label): preview card clear of the bar", card.minY >= bar.maxY, "card.minY=\(Int(card.minY)) bar.maxY=\(Int(bar.maxY))")
+        }
+        spin()
+        if let outDir {
+            window.makeFirstResponder(c.table) // emphasized selection
+            spin(0.1)
+            snapshot(window, window.contentView!, outDir + "/glass-window.png")
+        }
+        check("no shelf")
+        store.update { $0.add(Shelf.Item(path: root + "/f00.txt", isDirectory: false)) }
+        c.renderShelf(); spin()
+        report("shelf strip makes the bar taller", c.floatingBarForTesting.frame.height > BrowserWindowController.barHeight + 1,
+               "height=\(Int(c.floatingBarForTesting.frame.height))")
+        check("with shelf")
         return ok
     }
 }

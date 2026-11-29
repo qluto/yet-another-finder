@@ -125,8 +125,7 @@ final class ShelfBar: NSView, NSDraggingSource {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
+        // No fill of its own: it sits in the floating glass bar, which takes on the accent tint.
         icons.orientation = .horizontal
         icons.spacing = -10 // a fanned stack
         title.font = .systemFont(ofSize: 12, weight: .semibold)
