@@ -868,6 +868,17 @@ enum SelfTest {
         // drop from another app
         c.shelve(urls: [URL(fileURLWithPath: root + "/a/zzz.txt")])
         report("drop adds", store.shelf.count == 3 && store.shelf.contains(root + "/a/zzz.txt"), "\(store.shelf.count)")
+        // ⌘⌫ / dd: trash the item under the cursor (our fake Trash), u brings it back
+        c.navigate(to: root + "/a", select: "zzz.txt")
+        let before = ls("a")
+        c.perform(.trash); waitIdle()
+        report("⌘⌫ trashes the cursor item", !exists("a/zzz.txt") && ls(".trash").contains { $0.hasSuffix("-zzz.txt") }, "a=\(ls("a"))")
+        report("trashed item leaves the shelf", !store.shelf.contains(root + "/a/zzz.txt") && store.shelf.count == 2, "\(store.shelf.count)")
+        report("cursor moves to a neighbor", c.selectedName == before.filter { $0 != "zzz.txt" }.last, c.selectedName ?? "nil")
+        report("status says it is undoable", c.statusTextForTesting == L.trashed("zzz.txt"), c.statusTextForTesting)
+        c.perform(.undo); waitIdle()
+        report("u puts it back from the Trash", ls("a") == before && c.selectedName == "zzz.txt", "a=\(ls("a")) sel=\(c.selectedName ?? "nil")")
+        report("undo message names the Trash", c.statusTextForTesting.hasPrefix(L.restoredFromTrash(1)), c.statusTextForTesting)
         // persistence
         let key = "YAFShelfSelfTest-\(UUID().uuidString)"
         let p1 = ShelfStore(defaultsKey: key)

@@ -535,6 +535,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             statusLabel.stringValue = L.shelfCleared
         case .paste(let m): beginPaste(m)
         case .undo: undoLastPaste()
+        case .trash: trashSelected()
         case .toggleVizMode:
             guard let target = vizTarget() else { return }
             // overview → size → tiles (tiles only if the folder has photos/videos) → overview …
@@ -1211,6 +1212,33 @@ extension BrowserWindowController {
         statusLabel.stringValue = msg
     }
 
+    /// ⌘⌫ / dd: the item under the cursor goes to the Trash (no prompt, like Finder; u restores it).
+    func trashSelected() {
+        guard let r = selectedRow else { return }
+        guard case .idle = pasteState, !shelfStore.busy else { statusLabel.stringValue = L.busy; return }
+        let i = table.selectedRow
+        let neighbor = (i + 1 < rows.count ? rows[i + 1] : i > 0 ? rows[i - 1] : nil)?.item.name
+        let path = r.item.path, folder = (path as NSString).deletingLastPathComponent
+        shelfStore.busy = true
+        let trash = shelfStore.trash
+        let store = shelfStore
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = FileOperator.trash([path], in: folder, trash: trash)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let folders = store.finishTrash(result, sender: self ?? store)
+                    guard let self else { return }
+                    self.filesChanged(folders, select: neighbor)
+                    if let f = result.failures.first {
+                        self.statusLabel.stringValue = L.trashFailed(r.item.name, f.message)
+                    } else {
+                        self.statusLabel.stringValue = L.trashed(r.item.name)
+                    }
+                }
+            }
+        }
+    }
+
     func undoLastPaste() {
         guard case .idle = pasteState, !shelfStore.busy else { statusLabel.stringValue = L.busy; return }
         guard let j = shelfStore.popUndo() else { statusLabel.stringValue = L.nothingToUndo; return }
@@ -1223,8 +1251,14 @@ extension BrowserWindowController {
                 MainActor.assumeIsolated {
                     let folders = store.finishUndo(j, sender: self ?? store)
                     guard let self else { return }
-                    self.filesChanged(folders, select: nil)
-                    var msg = L.undone(j.mode, j.targets.count)
+                    let restored = j.trashedCount
+                    // Put the cursor back on what came out of the Trash.
+                    let back: String? = restored > 0 ? j.records.compactMap {
+                        if case .trashed(let o, _) = $0, (o as NSString).deletingLastPathComponent == self.currentPath { return (o as NSString).lastPathComponent }
+                        return nil
+                    }.first : nil
+                    self.filesChanged(folders, select: back)
+                    var msg = restored > 0 ? L.restoredFromTrash(restored) : L.undone(j.mode, j.targets.count)
                     if let f = failures.first {
                         msg += L.failed(failures.count, "\((f.path as NSString).lastPathComponent): \(f.message)")
                     }

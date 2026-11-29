@@ -87,6 +87,22 @@ final class ShelfStore {
         return folders
     }
 
+    /// Bookkeeping after ⌘⌫: undoable, and trashed items (or what was inside them) leave the shelf.
+    @discardableResult
+    func finishTrash(_ result: FileOpResult, sender: AnyObject) -> Set<String> {
+        pushUndo(result.journal)
+        let trashed = result.journal.records.compactMap { r -> String? in
+            if case .trashed(let o, _) = r { return o }
+            return nil
+        }
+        let gone = Set(shelf.paths.filter { p in trashed.contains { p == $0 || p.hasPrefix($0 + "/") } })
+        if !gone.isEmpty { update { $0.remove(paths: gone) } }
+        let folders: Set<String> = [result.journal.destination]
+        Self.announce(folders: folders, from: sender)
+        becameIdle()
+        return folders
+    }
+
     @discardableResult
     func finishUndo(_ j: FileJournal, sender: AnyObject) -> Set<String> {
         if j.mode == .move {

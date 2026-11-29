@@ -36,4 +36,15 @@ import Testing
         #expect(keys.map { m.handle(KeyPress($0)) } == [.toggleShelf, .shelveAll, .clearShelf, .paste(.copy), .paste(.move), .undo])
         #expect(m.handle(KeyPress("c", .command)) == .copyPath) // path copy moved to ⌘C
     }
+
+    @Test func trashKeys() {
+        #expect(run([KeyPress(special: .backspace, .command)]) == [.trash])
+        #expect(run([KeyPress(special: .backspace)]) == [.parent]) // plain ⌫ still goes up
+        #expect(run([KeyPress("d"), KeyPress("d")]) == [.none, .trash])
+        #expect(run([KeyPress("d"), KeyPress("j"), KeyPress("j")]) == [.none, .none, .move(1)]) // d then anything else: dropped
+        #expect(run([KeyPress("d"), KeyPress(special: .down), KeyPress("d")]) == [.none, .move(1), .none])
+        var m = KeyMap()
+        _ = m.handle(KeyPress("d"))
+        #expect(m.hasPendingInput)
+    }
 }

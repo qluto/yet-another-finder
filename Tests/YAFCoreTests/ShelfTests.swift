@@ -111,6 +111,20 @@ import Testing
         #expect(!PastePlan.exists(root + "/dst/d"))
     }
 
+    @Test func trashAndUndo() throws {
+        let root = try makeTree(["src/a.txt", "src/d/x.bin"])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let trash = fakeTrash(root)
+        let res = FileOperator.trash([root + "/src/a.txt", root + "/src/d"], in: root + "/src", trash: trash)
+        #expect(res.failures.isEmpty)
+        #expect(!PastePlan.exists(root + "/src/a.txt") && !PastePlan.exists(root + "/src/d"))
+        #expect(res.journal.trashedCount == 2 && res.journal.targets.isEmpty)
+        #expect(FileOperator.undo(res.journal, trash: trash).isEmpty)
+        #expect(PastePlan.exists(root + "/src/a.txt") && PastePlan.exists(root + "/src/d/x.bin"))
+        // A replace also leaves .trashed records, but that journal is not a trash.
+        #expect(FileJournal(mode: .copy, destination: root).trashedCount == 0)
+    }
+
     @Test func moveAndUndo() throws {
         let root = try makeTree(["src/a.txt", "src/d/x.bin"], dirs: ["dst"])
         defer { try? FileManager.default.removeItem(atPath: root) }

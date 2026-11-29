@@ -139,6 +139,10 @@ public struct FileJournal: Sendable, Equatable {
             }
         }
     }
+    /// Items this journal sent to the Trash on purpose (⌘⌫), not as part of a replace.
+    public var trashedCount: Int {
+        targets.isEmpty ? records.filter { if case .trashed = $0 { return true }; return false }.count : 0
+    }
     public var moves: [String: String] {
         var m: [String: String] = [:]
         for case .moved(let from, let to) in records { m[from] = to }
@@ -243,6 +247,22 @@ public enum FileOperator {
                 progress(p)
             }
             if result.cancelled { break }
+        }
+        return result
+    }
+
+    /// Moves items to the Trash (⌘⌫). The journal's `.trashed` records let `undo` put them back.
+    public static func trash(_ paths: [String], in folder: String, trash: Trasher = systemTrash) -> FileOpResult {
+        var result = FileOpResult(journal: FileJournal(mode: .move, destination: folder))
+        for p in paths {
+            do {
+                guard let out = try trash(URL(fileURLWithPath: p)) else {
+                    result.failures.append(FileOpFailure(path: p, message: "no Trash location")); continue
+                }
+                result.journal.records.append(.trashed(original: p, trashURL: out.path))
+            } catch {
+                result.failures.append(FileOpFailure(path: p, message: error.localizedDescription))
+            }
         }
         return result
     }

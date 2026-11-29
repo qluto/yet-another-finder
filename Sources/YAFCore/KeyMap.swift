@@ -48,26 +48,31 @@ public enum BrowserAction: Equatable, Sendable {
     case shelveAll          // Y: every row shown (e.g. all search results)
     case clearShelf         // X
     case paste(PasteMode)   // p copy here / P move here (asks first)
-    case undo               // u: reverse the last paste
+    case undo               // u: reverse the last paste (or trash)
+    case trash              // ⌘⌫ / dd: move the item under the cursor to the Trash (u brings it back)
 }
 
 /// Normal-mode keyboard state machine (vim-like with macOS fallbacks).
 /// Search mode text entry is handled by a real text field so the IME works.
 public struct KeyMap: Sendable {
     private var pendingG = false
+    private var pendingD = false
     private var count = 0
 
     public init() {}
 
-    public var hasPendingInput: Bool { pendingG || count > 0 }
+    public var hasPendingInput: Bool { pendingG || pendingD || count > 0 }
 
     public mutating func handle(_ key: KeyPress) -> BrowserAction {
         let n = max(count, 1)
         defer { if !(key.character?.isNumber ?? false) || key.modifiers.contains(.command) { count = 0 } }
 
+        let wasPendingD = pendingD
+        pendingD = false
         if let sp = key.special {
             pendingG = false
             switch (sp, key.modifiers.contains(.command)) {
+            case (.backspace, true): return .trash
             case (.up, true): return .parent
             case (.down, true): return .activate
             case (.down, false): return .move(n)
@@ -116,6 +121,7 @@ public struct KeyMap: Sendable {
             pendingG = false
             return c == "g" ? .top : .none
         }
+        if wasPendingD { return c == "d" ? .trash : .none }
         if let d = c.wholeNumberValue, (d > 0 || count > 0) {
             count = min(count * 10 + d, 9999)
             return .none
@@ -126,6 +132,7 @@ public struct KeyMap: Sendable {
         case "h", "-": return .parent
         case "l": return .activate
         case "g": pendingG = true; return .none
+        case "d": pendingD = true; return .none
         case "G": return .bottom
         case "/": return .beginSearch
         case ".": return .toggleHidden

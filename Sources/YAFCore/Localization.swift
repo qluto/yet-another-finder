@@ -217,8 +217,8 @@ public enum L {
     // MARK: Shelf
     public static func shelfTitle(_ n: Int) -> String { lang == .ja ? "シェルフ \(num(n)) 項目" : "Shelf · \(en(n, "item", "items"))" }
     public static var shelfHints: String {
-        t("p ここにコピー · P ここに移動 · y 外す · X 空に · ドラッグで他のアプリへ",
-          "p copy here · P move here · y remove · X clear · drag to other apps")
+        t("p ここにコピー · P ここに移動 · y 下ろす · X 全部下ろす · ドラッグで他のアプリへ",
+          "p copy here · P move here · y unshelve · X unshelve all · drag to other apps")
     }
     public static var shelfDropHere: String { t("ドロップしてシェルフに追加", "Drop to add to the shelf") }
     public static var measuring: String { t("計測中…", "measuring…") }
@@ -226,12 +226,12 @@ public enum L {
         lang == .ja ? "シェルフに追加: \(name)（\(num(n)) 項目）" : "Added to shelf: \(name) (\(en(n, "item", "items")))"
     }
     public static func shelfRemoved(_ name: String, _ n: Int) -> String {
-        lang == .ja ? "シェルフから外しました: \(name)（残り \(num(n)) 項目）" : "Removed from shelf: \(name) (\(en(n, "item", "items")) left)"
+        lang == .ja ? "シェルフから下ろしました: \(name)（ファイルはそのまま・残り \(num(n)) 項目）" : "Unshelved: \(name) (file untouched · \(en(n, "item", "items")) left)"
     }
     public static func shelfAddedMany(_ added: Int, _ total: Int) -> String {
         lang == .ja ? "\(num(added)) 項目をシェルフに追加（計 \(num(total)) 項目）" : "Added \(en(added, "item", "items")) to the shelf (\(num(total)) total)"
     }
-    public static var shelfCleared: String { t("シェルフを空にしました", "Shelf cleared") }
+    public static var shelfCleared: String { t("シェルフを空にしました（ファイルはそのまま）", "Shelf emptied (files untouched)") }
     public static var shelfEmpty: String { t("シェルフは空です（y で追加）", "The shelf is empty (y adds the item under the cursor)") }
     public static func nothingToPaste(_ blocked: Int) -> String {
         lang == .ja ? "貼り付けられる項目がありません（対象外 \(num(blocked)) 件）" : "Nothing to paste here (\(en(blocked, "item", "items")) not applicable)"
@@ -288,6 +288,15 @@ public enum L {
         case (.en, .copy): return "Undone: \(en(n, "copied item", "copied items")) moved to the Trash"
         case (.en, .move): return "Undone: \(en(n, "item", "items")) moved back"
         }
+    }
+    public static func trashed(_ name: String) -> String {
+        lang == .ja ? "ゴミ箱に入れました: \(name) · u で元に戻す" : "Moved to the Trash: \(name) · u to undo"
+    }
+    public static func trashFailed(_ name: String, _ why: String) -> String {
+        lang == .ja ? "ゴミ箱に入れられませんでした: \(name)（\(why)）" : "Couldn't move to the Trash: \(name) (\(why))"
+    }
+    public static func restoredFromTrash(_ n: Int) -> String {
+        lang == .ja ? "取り消しました: \(num(n)) 項目をゴミ箱から戻しました" : "Undone: \(en(n, "item", "items")) put back from the Trash"
     }
     public static var busy: String { t("ファイル操作の実行中です", "A file operation is running") }
 }
