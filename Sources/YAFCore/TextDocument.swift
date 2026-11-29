@@ -13,6 +13,8 @@ public struct TextDocument: Sendable {
     public let truncated: Bool
     public let longestLine: Int
     public let encodingName: String
+    /// Some bytes were invalid in every candidate encoding and were replaced.
+    public var lossy = false
 
     /// The first `lines` lines, capped at `bytes` (never splitting a UTF-8 sequence): what is shown
     /// as plain text when rendering is suppressed.
@@ -41,22 +43,23 @@ public struct RenderPolicy: Sendable {
 
     public init() {}
 
+    /// Why rendering was suppressed (worded by the UI in the current language, see `L.reason`).
+    public enum Reason: Sendable, Equatable {
+        case tooManyLines(total: Int, max: Int)
+        case tooLarge(bytes: Int64)
+        case longLine(chars: Int)
+    }
+
     public enum Decision: Sendable, Equatable {
         case render
-        case suppressed(reason: String)
+        case suppressed(Reason)
     }
 
     public func decide(_ doc: TextDocument, force: Bool) -> Decision {
         if force { return .render }
-        if let total = doc.totalLines, total > maxLines {
-            return .suppressed(reason: "\(total.formatted()) 行あります（\(maxLines.formatted()) 行超）")
-        }
-        if doc.totalLines == nil || doc.fileBytes > maxBytes {
-            return .suppressed(reason: "ファイルが大きいため（\(ByteCountFormatter.string(fromByteCount: doc.fileBytes, countStyle: .file))）")
-        }
-        if doc.longestLine > maxLineLength {
-            return .suppressed(reason: "とても長い行があります（\(doc.longestLine.formatted()) 文字）")
-        }
+        if let total = doc.totalLines, total > maxLines { return .suppressed(.tooManyLines(total: total, max: maxLines)) }
+        if doc.totalLines == nil || doc.fileBytes > maxBytes { return .suppressed(.tooLarge(bytes: doc.fileBytes)) }
+        if doc.longestLine > maxLineLength { return .suppressed(.longLine(chars: doc.longestLine)) }
         return .render
     }
 }
@@ -105,8 +108,11 @@ public enum TextLoader {
         let data = head
         let (text, encoding) = decode(data)
         let longest = longestLine(data)
-        return .text(TextDocument(text: text, format: format, fileBytes: size, totalLines: totalLines,
-                                  truncated: data.count < Int(size), longestLine: longest, encodingName: encoding))
+        var doc = TextDocument(text: text, format: format, fileBytes: size, totalLines: totalLines,
+                               truncated: data.count < Int(size), longestLine: longest,
+                               encodingName: encoding == "UTF-8?" ? "UTF-8" : encoding)
+        doc.lossy = encoding == "UTF-8?"
+        return .text(doc)
     }
 
     static func newlines(_ d: Data) -> Int {
@@ -153,6 +159,6 @@ public enum TextLoader {
         for (enc, name) in [(String.Encoding.shiftJIS, "Shift_JIS"), (.japaneseEUC, "EUC-JP"), (.iso2022JP, "ISO-2022-JP")] {
             if let s = String(data: d, encoding: enc) { return (s, name) }
         }
-        return (String(decoding: d, as: UTF8.self), "UTF-8（一部不正なバイトを置換）")
+        return (String(decoding: d, as: UTF8.self), "UTF-8?")
     }
 }

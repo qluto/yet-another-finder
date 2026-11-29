@@ -106,8 +106,7 @@ import Testing
     @Test func longLineSuppresses() {
         let p = write("min.js", Data(("var a=" + String(repeating: "1,", count: 10_000)).utf8))
         let d = doc(TextLoader.load(path: p, format: .code("JavaScript")))!
-        if case .suppressed(let r) = RenderPolicy().decide(d, force: false) { #expect(r.contains("長い行")) }
-        else { Issue.record("expected suppression") }
+        #expect(RenderPolicy().decide(d, force: false) == .suppressed(.longLine(chars: d.longestLine)))
     }
 
     @Test func binaryAndShiftJIS() {

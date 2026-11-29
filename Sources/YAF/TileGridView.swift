@@ -99,10 +99,10 @@ final class TileGridView: NSView {
     /// What the user cares about: which folder, how many photos, how big — plus a transient
     /// "loading" note only while tiles on screen are still empty. (Load counters are diagnostics,
     /// they keep growing with every zoom/scroll and mean nothing to a user.)
-    private func updateHeader() {
+    func updateHeader() {
         let bytes = items.reduce(Int64(0)) { $0 + $1.size }
-        var s = "\(title)   \(Fmt.count(items.count)) 枚 · \(Fmt.bytes(bytes))"
-        if visibleBlank > 0 { s += "   読み込み中…" }
+        var s = "\(title)   \(L.photos(items.count)) · \(Fmt.bytes(bytes))"
+        if visibleBlank > 0 { s += "   " + L.loading }
         if header.stringValue != s { header.stringValue = s }
     }
 
@@ -326,7 +326,7 @@ final class TileItem: NSCollectionViewItem {
         borderLayer.isHidden = true
         v.layer?.addSublayer(borderLayer)
         placeholder.contentTintColor = .tertiaryLabelColor
-        videoBadge.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "動画")
+        videoBadge.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: L.video)
         videoBadge.contentTintColor = .white
         videoBadge.shadow = {
             let sh = NSShadow()

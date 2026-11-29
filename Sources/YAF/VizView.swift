@@ -7,22 +7,12 @@ final class VizModel {
     var title = ""
     var stats: DirectoryStats?
     var indexedEntries = 0
+    /// Bumped on language change so SwiftUI re-reads the localized strings.
+    var languageTick = 0
 }
 
 extension FileKind {
-    var label: String {
-        switch self {
-        case .code: "コード"
-        case .image: "画像"
-        case .video: "動画"
-        case .audio: "音声"
-        case .document: "書類"
-        case .archive: "アーカイブ"
-        case .data: "データ"
-        case .app: "アプリ"
-        case .other: "その他"
-        }
-    }
+    var label: String { L.kind(self) }
 
     /// Single source of truth for kind colors (list icons, treemap, legend).
     var nsColor: NSColor {
@@ -43,10 +33,10 @@ extension FileKind {
 }
 
 enum Fmt {
-    static func bytes(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
-    static func count(_ n: Int) -> String { n.formatted(.number) }
+    static func bytes(_ b: Int64) -> String { b.formatted(.byteCount(style: .file).locale(L.locale)) }
+    static func count(_ n: Int) -> String { n.formatted(.number.locale(L.locale)) }
     static func relative(_ t: Int64) -> String {
-        Date(timeIntervalSince1970: TimeInterval(t)).formatted(.relative(presentation: .named))
+        Date(timeIntervalSince1970: TimeInterval(t)).formatted(.relative(presentation: .named).locale(L.locale))
     }
 }
 
@@ -54,7 +44,8 @@ struct VizView: View {
     let model: VizModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let _ = model.languageTick // re-render when the language changes
+        return VStack(alignment: .leading, spacing: 14) {
             header
             if let s = model.stats {
                 if s.totalBytes > 0 {
@@ -62,7 +53,7 @@ struct VizView: View {
                         .frame(maxWidth: .infinity, minHeight: 200, maxHeight: .infinity)
                     KindBar(kinds: s.kinds, total: s.totalBytes)
                 } else {
-                    Text(s.fileCount == 0 ? "空のフォルダ" : "サイズを集計できるファイルがありません（パッケージは中身を数えません）").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
+                    Text(s.fileCount == 0 ? L.emptyFolder : L.noSizedFiles).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
                 }
                 RecentList(recent: s.recent)
             } else {
@@ -71,6 +62,9 @@ struct VizView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // Child views (legend, recent list) have unchanged inputs on a language switch, so SwiftUI
+        // would reuse them; a new identity forces the whole panel to re-render in the new language.
+        .id(model.languageTick)
     }
 
     private var header: some View {
@@ -79,15 +73,15 @@ struct VizView: View {
             if let s = model.stats {
                 HStack(spacing: 12) {
                     Label(Fmt.bytes(s.totalBytes), systemImage: "internaldrive")
-                    Label("\(Fmt.count(s.fileCount)) ファイル", systemImage: "doc")
-                    Label("\(Fmt.count(s.dirCount)) フォルダ", systemImage: "folder")
+                    Label(L.files(s.fileCount), systemImage: "doc")
+                    Label(L.folders(s.dirCount), systemImage: "folder")
                     if !s.complete {
-                        Label("集計中…", systemImage: "hourglass").foregroundStyle(.orange)
+                        Label(L.aggregating, systemImage: "hourglass").foregroundStyle(.orange)
                     }
                 }
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
-                Text("索引対象のみの集計（隠しファイル・node_modules/.git 等・パッケージ内部を除く）")
+                Text(L.indexedOnlyNote)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -118,7 +112,7 @@ struct TreemapView: View {
                 }
             }
         }
-        .accessibilityLabel("サイズのツリーマップ")
+        .accessibilityLabel(L.treemapLabel)
     }
 }
 
@@ -129,7 +123,7 @@ struct KindBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Chart(kinds) { k in
-                BarMark(x: .value("サイズ", k.bytes), y: .value("", "all"))
+                BarMark(x: .value(L.sizeAxis, k.bytes), y: .value("", "all"))
                     .foregroundStyle(k.kind.color)
             }
             .chartXAxis(.hidden)
@@ -165,7 +159,7 @@ struct RecentList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("最近変更されたファイル").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(L.recentFiles).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(recent) { r in
                 HStack {
                     Text(r.path).lineLimit(1).truncationMode(.head)

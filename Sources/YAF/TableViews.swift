@@ -93,7 +93,7 @@ enum DateFmt {
     static func short(_ t: Int64) -> String {
         let d = Date(timeIntervalSince1970: TimeInterval(t))
         let cal = Calendar.current
-        if cal.isDateInToday(d) { return "今日 " + time.string(from: d) }
+        if cal.isDateInToday(d) { return L.today + " " + time.string(from: d) }
         if cal.isDate(d, equalTo: Date(), toGranularity: .year) { return monthDay.string(from: d) }
         return full.string(from: d)
     }

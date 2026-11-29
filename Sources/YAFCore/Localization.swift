@@ -1,0 +1,177 @@
+import Foundation
+import Synchronization
+
+/// User-facing language choice (persisted).
+public enum AppLanguage: String, CaseIterable, Sendable {
+    case system, ja, en
+}
+
+/// The language actually used for display.
+public enum Lang: Sendable, Equatable { case ja, en }
+
+/// All UI strings, Japanese and English side by side so a missing translation can't compile.
+/// Switch with `L.set(_:)`; observers of `L.didChange` refresh their views.
+public enum L {
+    public static let didChange = Notification.Name("YAFLanguageDidChange")
+    public static let defaultsKey = "YAFLanguage"
+    private static let state = Mutex<AppLanguage>(
+        AppLanguage(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .system)
+
+    public static var setting: AppLanguage { state.withLock { $0 } }
+    public static var lang: Lang { resolve(setting) }
+
+    public static func resolve(_ s: AppLanguage, preferred: [String] = Locale.preferredLanguages) -> Lang {
+        switch s {
+        case .ja: return .ja
+        case .en: return .en
+        case .system: return (preferred.first ?? "en").hasPrefix("ja") ? .ja : .en
+        }
+    }
+
+    /// Changes the language, persists it, and tells the UI to refresh.
+    public static func set(_ s: AppLanguage, persist: Bool = true) {
+        state.withLock { $0 = s }
+        if persist { UserDefaults.standard.set(s.rawValue, forKey: defaultsKey) }
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
+    /// Locale for numbers / dates in the chosen language.
+    public static var locale: Locale { lang == .ja ? Locale(identifier: "ja_JP") : Locale(identifier: "en_US") }
+
+    static func t(_ ja: String, _ en: String) -> String { lang == .ja ? ja : en }
+    static func num(_ n: Int) -> String { n.formatted(.number.locale(locale)) }
+    /// English plural helper ("1 item", "2 items").
+    static func en(_ n: Int, _ one: String, _ many: String) -> String { "\(num(n)) \(n == 1 ? one : many)" }
+
+    // MARK: Menus
+    public static var menuAbout: String { t("YAF について", "About YAF") }
+    public static var menuHide: String { t("YAF を隠す", "Hide YAF") }
+    public static var menuQuit: String { t("YAF を終了", "Quit YAF") }
+    public static var menuFile: String { t("ファイル", "File") }
+    public static var menuNewWindow: String { t("新規ウィンドウ", "New Window") }
+    public static var menuCloseWindow: String { t("ウィンドウを閉じる", "Close Window") }
+    public static var menuEdit: String { t("編集", "Edit") }
+    public static var menuUndo: String { t("取り消す", "Undo") }
+    public static var menuCut: String { t("カット", "Cut") }
+    public static var menuCopy: String { t("コピー", "Copy") }
+    public static var menuPaste: String { t("ペースト", "Paste") }
+    public static var menuSelectAll: String { t("すべてを選択", "Select All") }
+    public static var menuView: String { t("表示", "View") }
+    public static var menuZoomIn: String { t("タイルを拡大", "Zoom In Tiles") }
+    public static var menuZoomOut: String { t("タイルを縮小", "Zoom Out Tiles") }
+    public static var menuZoomReset: String { t("タイルを標準サイズに", "Actual Tile Size") }
+    public static var menuLanguage: String { t("言語", "Language") }
+    public static var menuLanguageSystem: String { t("システムに合わせる", "Match System") }
+    /// Language names are always shown in their own language.
+    public static let languageNameJA = "日本語"
+    public static let languageNameEN = "English"
+
+    // MARK: List
+    public static var columnName: String { t("名前", "Name") }
+    public static var columnSize: String { t("サイズ*", "Size*") }
+    public static var columnSizeHelp: String {
+        t("フォルダのサイズは索引対象のみの合計です（隠しファイル・node_modules/.git 等・パッケージ内部は含みません）",
+          "Folder sizes count indexed files only (hidden files, node_modules/.git etc. and package contents are excluded)")
+    }
+    public static var columnModified: String { t("変更日", "Modified") }
+    public static var today: String { t("今日", "Today") }
+
+    public static func items(_ n: Int) -> String { lang == .ja ? "\(num(n)) 項目" : en(n, "item", "items") }
+    public static var hiddenShown: String { t("隠しファイルを表示", "Showing hidden files") }
+    public static var hiddenHidden: String { t("隠しファイルを非表示", "Hiding hidden files") }
+    public static func copiedPath(_ p: String) -> String { t("パスをコピー: \(p)", "Copied path: \(p)") }
+    public static func cannotRead(_ err: String) -> String { t("読み取れません: \(err)", "Can't read: \(err)") }
+    public static var cannotReadFolder: String { t("このフォルダを読み取れません。", "This folder can't be read.") }
+    public static var fullDiskAccessHint: String {
+        t("（システム設定 › プライバシーとセキュリティ › フルディスクアクセス で許可が必要な場合があります）",
+          " (You may need to allow it in System Settings › Privacy & Security › Full Disk Access.)")
+    }
+    public static func cloudOnly(_ name: String, _ size: String) -> String {
+        t("☁️ \(name)\nクラウド上のみ（\(size)）\nプレビューはダウンロードを避けるため表示しません",
+          "☁️ \(name)\nIn the cloud only (\(size))\nNot previewed to avoid downloading it")
+    }
+
+    // MARK: Search / index
+    public static var searchPlaceholder: String {
+        t("このフォルダ以下を検索（スペース区切りで AND、大文字を含むと大小区別）",
+          "Search below this folder (spaces = AND, an upper-case letter makes it case-sensitive)")
+    }
+    public static var keyHints: String {
+        t("で検索 · j/k 移動 · l/⏎ 開く · h 上へ · space Quick Look · tab フォルダ可視化 · v タイル⇄ツリーマップ · . 隠しファイル",
+          "search · j/k move · l/⏎ open · h up · space Quick Look · tab folder view · v tiles⇄treemap · . hidden files")
+    }
+    public static var searchHints: String {
+        t("⏎ 移動 · ⌘⏎ 開く · ↑↓/⌃n⌃p 選択 · tab リストへ · esc 終了",
+          "⏎ go · ⌘⏎ open · ↑↓/⌃n⌃p select · tab to list · esc close")
+    }
+    public static func hits(_ n: Int, _ ms: String) -> String {
+        lang == .ja ? "\(num(n)) 件ヒット · \(ms)" : "\(en(n, "match", "matches")) · \(ms)"
+    }
+    public static func indexingProgress(_ n: Int) -> String { lang == .ja ? "索引中 \(num(n))" : "indexing \(num(n))" }
+    public static func indexDone(_ n: Int, _ secs: String, _ root: String) -> String {
+        lang == .ja ? "索引 \(num(n)) 件 · \(secs) · \(root)" : "Indexed \(en(n, "item", "items")) · \(secs) · \(root)"
+    }
+    public static func indexing(_ n: Int) -> String { lang == .ja ? "索引中… \(num(n)) 件" : "Indexing… \(en(n, "item", "items"))" }
+
+    // MARK: Visualization
+    public static func kind(_ k: FileKind) -> String {
+        switch k {
+        case .code: t("コード", "Code")
+        case .image: t("画像", "Images")
+        case .video: t("動画", "Video")
+        case .audio: t("音声", "Audio")
+        case .document: t("書類", "Documents")
+        case .archive: t("アーカイブ", "Archives")
+        case .data: t("データ", "Data")
+        case .app: t("アプリ", "Apps")
+        case .other: t("その他", "Other")
+        }
+    }
+    public static var emptyFolder: String { t("空のフォルダ", "Empty folder") }
+    public static var noSizedFiles: String {
+        t("サイズを集計できるファイルがありません（パッケージは中身を数えません）",
+          "No files to size (package contents aren't counted)")
+    }
+    public static func files(_ n: Int) -> String { lang == .ja ? "\(num(n)) ファイル" : en(n, "file", "files") }
+    public static func folders(_ n: Int) -> String { lang == .ja ? "\(num(n)) フォルダ" : en(n, "folder", "folders") }
+    public static var aggregating: String { t("集計中…", "Counting…") }
+    public static var indexedOnlyNote: String {
+        t("索引対象のみの集計（隠しファイル・node_modules/.git 等・パッケージ内部を除く）",
+          "Indexed files only (excludes hidden files, node_modules/.git etc. and package contents)")
+    }
+    public static var treemapLabel: String { t("サイズのツリーマップ", "Size treemap") }
+    public static var sizeAxis: String { t("サイズ", "Size") }
+    public static var recentFiles: String { t("最近変更されたファイル", "Recently modified") }
+
+    // MARK: Photo tiles
+    public static func photos(_ n: Int) -> String { lang == .ja ? "\(num(n)) 枚" : en(n, "photo", "photos") }
+    public static var loading: String { t("読み込み中…", "Loading…") }
+    public static var video: String { t("動画", "Video") }
+
+    // MARK: Text preview
+    public static var renderAnyway: String { t("それでもレンダリング（r）", "Render anyway (r)") }
+    public static var warning: String { t("注意", "Warning") }
+    public static var binaryNotShown: String { t("バイナリデータのため表示しません", "Binary data — not shown") }
+    public static var plainText: String { t("テキスト", "Text") }
+    public static func lines(_ n: Int) -> String { lang == .ja ? "\(num(n)) 行" : en(n, "line", "lines") }
+    public static var linesUnknown: String { t("行数未計測", "lines not counted") }
+    public static var lossySuffix: String { t("（一部不正なバイトを置換）", " (invalid bytes replaced)") }
+
+    public static func reason(_ r: RenderPolicy.Reason) -> String {
+        switch r {
+        case .tooManyLines(let total, let max):
+            return lang == .ja ? "\(num(total)) 行あります（\(num(max)) 行超）" : "\(en(total, "line", "lines")) (over \(num(max)))"
+        case .tooLarge(let bytes):
+            let size = bytes.formatted(.byteCount(style: .file).locale(locale))
+            return t("ファイルが大きいため（\(size)）", "The file is large (\(size))")
+        case .longLine(let chars):
+            return lang == .ja ? "とても長い行があります（\(num(chars)) 文字）" : "It has a very long line (\(en(chars, "character", "characters")))"
+        }
+    }
+
+    public static func suppressedBanner(_ r: RenderPolicy.Reason, shownLines: Int) -> String {
+        lang == .ja
+            ? "\(reason(r))。表示を速く保つためレンダリングを止め、先頭 \(num(shownLines)) 行をプレーンテキストで表示しています。"
+            : "\(reason(r)). To keep things fast, rendering is off; showing the first \(en(shownLines, "line", "lines")) as plain text."
+    }
+}

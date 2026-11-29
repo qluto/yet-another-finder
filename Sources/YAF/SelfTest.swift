@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import Vision
 import YAFCore
 
 /// Headless regression checks that need AppKit/Quick Look (run without showing UI or taking focus):
@@ -7,6 +8,9 @@ import YAFCore
 @MainActor
 enum SelfTest {
     static func runIfRequested() {
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-language"), CommandLine.arguments.count > i + 1 {
+            exit(language(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--render-file"), CommandLine.arguments.count > i + 2 {
             // Snapshot of one real file's text preview (headless).
             NSApplication.shared.setActivationPolicy(.prohibited)
@@ -343,8 +347,8 @@ enum SelfTest {
         let fillMs = Date().timeIntervalSince(tFill) * 1000
         report("newly revealed tiles fill quickly", grid.visibleBlank == 0 && fillMs < 1000,
                String(format: "%d of %d were new → all filled in %.0f ms", blankAfterOut, grid.visibleCount, fillMs))
-        report("header says loading while tiles are empty", blankAfterOut == 0 || duringLoad.contains("読み込み中"), "\"\(duringLoad)\"")
-        report("loading note disappears when done", !grid.headerText.contains("読み込み中"), "\"\(grid.headerText)\"")
+        report("header says loading while tiles are empty", blankAfterOut == 0 || duringLoad.contains(L.loading), "\"\(duringLoad)\"")
+        report("loading note disappears when done", !grid.headerText.contains(L.loading), "\"\(grid.headerText)\"")
         if let rep = pane.bitmapImageRepForCachingDisplay(in: pane.bounds) {
             pane.cacheDisplay(in: pane.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out + "-out.png"))
@@ -360,7 +364,7 @@ enum SelfTest {
         waitLoaded()
         spin(0.05)
         let settled = grid.headerText
-        report("header stays stable after many zooms", !settled.contains("サムネイル") && !settled.contains("読み込み中") && settled.contains("\(items.count) 枚"),
+        report("header stays stable after many zooms", !settled.contains("サムネイル") && !settled.contains(L.loading) && settled.contains(L.photos(items.count)),
                "\"\(settled)\"")
         return ok
     }
@@ -451,5 +455,111 @@ enum SelfTest {
         rep.draw(in: NSRect(origin: .zero, size: rep.size), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         NSGraphicsContext.restoreGraphicsState()
         try? out.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+    }
+
+    /// Switches the real window between English and Japanese in every preview state and checks
+    /// that no Japanese is left in English mode (and that Japanese mode is really Japanese).
+    static func language(outDir: String) -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let saved = L.setting
+        defer { L.set(saved, persist: false) }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("yaf-lang-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        try? fm.createDirectory(atPath: root + "/photos", withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: root + "/src", withIntermediateDirectories: true)
+        for i in 0..<6 {
+            let ctx = CGContext(data: nil, width: 64, height: 48, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(CGColor(red: CGFloat(i) / 6, green: 0.5, blue: 0.7, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 48))
+            let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: root + "/photos/p\(i).png") as CFURL, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(d, ctx.makeImage()!, nil); CGImageDestinationFinalize(d)
+        }
+        fm.createFile(atPath: root + "/src/main.py", contents: Data("print('hi')\n".utf8))
+        fm.createFile(atPath: root + "/notes.md", contents: Data("# Notes\n\n- one\n- two\n".utf8))
+        fm.createFile(atPath: root + "/big.log", contents: Data((0..<12_000).map { "line \($0)" }.joined(separator: "\n").utf8))
+
+        L.set(.ja, persist: false)
+        let c = BrowserWindowController(path: root)
+        let window = c.window!
+        window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+        let delegate = AppDelegate()
+        func spin(_ t: Double = 0.4) {
+            let end = Date().addingTimeInterval(t)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)); window.contentView!.layoutSubtreeIfNeeded() }
+        }
+        func texts() -> [String] {
+            var out: [String] = []
+            func walk(_ v: NSView) {
+                if !v.isHiddenOrHasHiddenAncestor {
+                    if let f = v as? NSTextField { out.append(f.stringValue); out.append(f.placeholderString ?? "") }
+                    if let b = v as? NSButton { out.append(b.title) }
+                    if let t = v as? NSTableView { out += t.tableColumns.flatMap { [$0.title, $0.headerToolTip ?? ""] } }
+                }
+                v.subviews.forEach(walk)
+            }
+            walk(window.contentView!)
+            func menu(_ m: NSMenu) { for i in m.items { out.append(i.title); if let s = i.submenu { out.append(s.title); menu(s) } } }
+            menu(delegate.menuForTesting())
+            return out.filter { !$0.isEmpty }
+        }
+        func hasJapanese(_ s: String) -> Bool {
+            // U+30FB (・) is excluded: OCR reads our "·" separator as the katakana middle dot.
+            s.unicodeScalars.contains { ((0x3040...0x30FF).contains($0.value) && $0.value != 0x30FB) || (0x4E00...0x9FFF).contains($0.value) }
+        }
+        /// What is actually drawn, read back with on-device OCR: catches SwiftUI views that
+        /// weren't re-rendered (they aren't NSTextFields, so the view walk can't see them).
+        func ocrPreview() -> [String] {
+            let v = c.preview
+            guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return [] }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            // Composite on the dark window background: white text on transparency would be unreadable to OCR.
+            let w = rep.pixelsWide, h = rep.pixelsHigh
+            guard let src = rep.cgImage,
+                  let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+            ctx.setFillColor(CGColor(gray: 0.12, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.draw(src, in: CGRect(x: 0, y: 0, width: w, height: h))
+            guard let cg = ctx.makeImage() else { return [] }
+            let req = VNRecognizeTextRequest()
+            req.recognitionLanguages = ["ja-JP", "en-US"]
+            req.recognitionLevel = .accurate
+            try? VNImageRequestHandler(cgImage: cg).perform([req])
+            return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        }
+        var ok = true
+        let states: [(String, () -> Void)] = [
+            ("folder list + treemap", { c.selectForTesting("src") }),
+            ("markdown preview", { c.selectForTesting("notes.md") }),
+            ("large file notice", { c.selectForTesting("big.log") }),
+            ("photo tiles", { c.selectForTesting("photos") }),
+            ("search", { c.beginSearchForTesting("main") }),
+        ]
+        for (name, enter) in states {
+            L.set(.ja, persist: false); enter(); spin()
+            // Switch live while this state is on screen.
+            L.set(.en, persist: false); spin(0.2)
+            let ocrEN = ocrPreview()
+            let en = (texts() + ocrEN).filter(hasJapanese).filter { $0 != L.languageNameJA }
+            L.set(.ja, persist: false); spin(0.2)
+            let jaCount = texts().filter(hasJapanese).count
+            let ocrJA = ocrPreview().filter(hasJapanese).count
+            // OCR must also see Japanese in JA mode, or the OCR check itself is blind.
+            let pass = en.isEmpty && jaCount > 0 && ocrJA > 0 && !ocrEN.isEmpty
+            ok = ok && pass
+            print("  \(pass ? "ok" : "NG") \(name): Japanese left in EN = \(en.count)\(en.isEmpty ? "" : " " + en.prefix(3).joined(separator: " | ")), JA strings = \(jaCount), OCR lines EN/JA-with-Japanese = \(ocrEN.count)/\(ocrJA)")
+        }
+        // Snapshots of the treemap state in both languages (SwiftUI text isn't in the view walk).
+        c.perform(.parent); spin()
+        c.selectForTesting("src"); spin()
+        for lang in [AppLanguage.en, .ja] {
+            L.set(lang, persist: false); spin(0.3)
+            if let rep = window.contentView!.bitmapImageRepForCachingDisplay(in: window.contentView!.bounds) {
+                window.contentView!.cacheDisplay(in: window.contentView!.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: outDir + "/lang-\(lang.rawValue).png"))
+            }
+        }
+        return ok
     }
 }

@@ -95,6 +95,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         window.setFrameAutosaveName("YAFBrowser")
         if !window.setFrameUsingName("YAFBrowser") { window.center() }
         indexer.onProgress = { [weak self] in self?.indexProgressed() }
+        NotificationCenter.default.addObserver(forName: L.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyLanguage() }
+        }
         navigate(to: path, select: select, record: false)
     }
 
@@ -126,16 +129,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         table.allowsTypeSelect = false
         table.focusRingType = .none
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        for (id, title, width) in [("name", "名前", 300.0), ("size", "サイズ", 84.0), ("date", "変更日", 112.0)] {
+        for (id, title, width) in [("name", L.columnName, 300.0), ("size", L.columnSize, 84.0), ("date", L.columnModified, 112.0)] {
             let col = NSTableColumn(identifier: .init(id))
             col.title = title
             col.width = width
             if id == "name" { col.resizingMask = [.autoresizingMask, .userResizingMask]; col.minWidth = 160 } else { col.resizingMask = .userResizingMask }
             if id != "name" { col.headerCell.alignment = .right }
-            if id == "size" {
-                col.title = "サイズ*"
-                col.headerToolTip = "フォルダのサイズは索引対象のみの合計です（隠しファイル・node_modules/.git 等・パッケージ内部は含みません）"
-            }
+            if id == "size" { col.headerToolTip = L.columnSizeHelp }
             table.addTableColumn(col)
         }
         table.dataSource = self
@@ -181,7 +181,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         slashLabel.font = .monospacedSystemFont(ofSize: 14, weight: .bold)
         slashLabel.textColor = .controlAccentColor
         searchField.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        searchField.placeholderString = "このフォルダ以下を検索（スペース区切りで AND、大文字を含むと大小区別）"
+        searchField.placeholderString = L.searchPlaceholder
         searchField.isBordered = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
@@ -240,6 +240,31 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         setSearchBarActive(false)
     }
 
+    /// Re-labels everything in place after a language switch (no reload, selection kept).
+    func applyLanguage() {
+        for col in table.tableColumns {
+            switch col.identifier.rawValue {
+            case "name": col.title = L.columnName
+            case "size": col.title = L.columnSize; col.headerToolTip = L.columnSizeHelp
+            default: col.title = L.columnModified
+            }
+        }
+        table.headerView?.needsDisplay = true
+        setSearchBarActive(mode == .search)
+        if mode == .search {
+            updateStatusForSearch(total: lastSearchStatus.total, elapsed: lastSearchStatus.elapsed,
+                                  indexed: lastSearchStatus.indexed, complete: lastSearchStatus.complete)
+        } else {
+            statusLabel.stringValue = L.items(items.count)
+        }
+        updateIndexLabel()
+        table.reloadData() // dates ("Today"), sizes
+        preview.textPreview.refreshLabels()
+        preview.tileGrid.updateHeader()
+        preview.vizModel.languageTick += 1
+        if case .message = preview.content, selectedRow?.item.isDataless == true { applyPreview() }
+    }
+
     private func fitColumns() {
         guard let clip = table.enclosingScrollView?.contentView, let name = table.tableColumns.first,
               table.numberOfColumns > 0 else { return }
@@ -255,15 +280,24 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         slashLabel.textColor = active ? .controlAccentColor : .tertiaryLabelColor
         if !active {
             searchField.stringValue = ""
-            searchField.placeholderString = "で検索 · j/k 移動 · l/⏎ 開く · h 上へ · space Quick Look · tab フォルダ可視化 · v タイル⇄ツリーマップ · . 隠しファイル"
+            searchField.placeholderString = L.keyHints
         } else {
-            searchField.placeholderString = "このフォルダ以下を検索（スペース区切りで AND、大文字を含むと大小区別）"
+            searchField.placeholderString = L.searchPlaceholder
         }
     }
 
     // MARK: - Navigation
 
     var selectedName: String? { selectedRow?.item.name }
+    /// Self-test hook: move the cursor to a named row (and let the preview update).
+    func selectForTesting(_ name: String) {
+        if let i = rows.firstIndex(where: { $0.item.name == name }) { select(row: i) }
+    }
+    func beginSearchForTesting(_ q: String) {
+        perform(.beginSearch)
+        searchField.stringValue = q
+        queryChanged(q)
+    }
 
     /// Shows `folder` (recording history if it's a different one) and selects `name` in it.
     func show(folder: String, select name: String?) {
@@ -299,11 +333,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         pathLabel.stringValue = (path as NSString).abbreviatingWithTildeInPath
         window?.title = (path as NSString).lastPathComponent
         if err != 0 {
-            let hint = (err == EPERM || err == EACCES) ? "（システム設定 › プライバシーとセキュリティ › フルディスクアクセス で許可が必要な場合があります）" : ""
-            statusLabel.stringValue = "読み取れません: \(String(cString: strerror(err)))"
-            preview.show(.message("このフォルダを読み取れません。\(hint)"))
+            let hint = (err == EPERM || err == EACCES) ? L.fullDiskAccessHint : ""
+            statusLabel.stringValue = L.cannotRead(String(cString: strerror(err)))
+            preview.show(.message(L.cannotReadFolder + hint))
         } else {
-            statusLabel.stringValue = "\(Fmt.count(items.count)) 項目"
+            statusLabel.stringValue = L.items(items.count)
         }
         updateIndexLabel()
         refreshDirSizes(force: true)
@@ -350,12 +384,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             includeHidden.toggle()
             let sel = selectedRow?.item.name
             navigate(to: currentPath, select: sel, record: false)
-            statusLabel.stringValue = includeHidden ? "隠しファイルを表示" : "隠しファイルを非表示"
+            statusLabel.stringValue = includeHidden ? L.hiddenShown : L.hiddenHidden
         case .copyPath:
             if let r = selectedRow {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(r.item.path, forType: .string)
-                statusLabel.stringValue = "パスをコピー: \((r.item.path as NSString).abbreviatingWithTildeInPath)"
+                statusLabel.stringValue = L.copiedPath((r.item.path as NSString).abbreviatingWithTildeInPath)
             }
         case .goHome: navigate(to: NSHomeDirectory(), select: nil)
         case .back:
@@ -451,7 +485,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         // Keep the selection if the chosen hit lives directly in this folder.
         let idx = selected.flatMap { s in rows.firstIndex { $0.item.path == s.path } } ?? selectionMemory[currentPath].flatMap { n in rows.firstIndex { $0.item.name == n } } ?? 0
         select(row: rows.isEmpty ? -1 : idx)
-        statusLabel.stringValue = "\(Fmt.count(items.count)) 項目"
+        statusLabel.stringValue = L.items(items.count)
     }
 
     private func queryChanged(_ text: String) {
@@ -508,13 +542,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    private var lastSearchStatus: (total: Int?, elapsed: Double?, indexed: Int, complete: Bool) = (nil, nil, 0, true)
+
     private func updateStatusForSearch(total: Int?, elapsed: Double?, indexed: Int = 0, complete: Bool = true) {
+        lastSearchStatus = (total, elapsed, indexed, complete)
         guard let total, let elapsed else {
-            statusLabel.stringValue = "⏎ 移動 · ⌘⏎ 開く · ↑↓/⌃n⌃p 選択 · tab リストへ · esc 終了"
+            statusLabel.stringValue = L.searchHints
             return
         }
         let ms = String(format: "%.1fms", elapsed * 1000)
-        statusLabel.stringValue = "\(Fmt.count(total)) 件ヒット · \(ms)" + (complete ? "" : " · 索引中 \(Fmt.count(indexed))")
+        statusLabel.stringValue = L.hits(total, ms) + (complete ? "" : " · " + L.indexingProgress(indexed))
     }
 
     // MARK: - Index progress, folder sizes, visualization
@@ -531,8 +568,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         let s = idx.snapshot()
         let rootName = (idx.root as NSString).abbreviatingWithTildeInPath
         indexLabel.stringValue = s.complete
-            ? "索引 \(Fmt.count(s.entryCount)) 件 · \(String(format: "%.2fs", s.elapsed)) · \(rootName)"
-            : "索引中… \(Fmt.count(s.entryCount)) 件"
+            ? L.indexDone(s.entryCount, String(format: "%.2fs", s.elapsed), rootName)
+            : L.indexing(s.entryCount)
     }
 
     /// Throttled: at most every 0.5 s while the walk is running, and once when it finishes.
@@ -628,7 +665,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         guard let r = selectedRow else { preview.show(.none); return }
         if r.item.isDataless {
             // Reading would trigger a cloud download; show metadata only.
-            preview.show(.message("☁️ \(r.item.name)\nクラウド上のみ（\(Fmt.bytes(r.item.size))）\nプレビューはダウンロードを避けるため表示しません"))
+            preview.show(.message(L.cloudOnly(r.item.name, Fmt.bytes(r.item.size))))
         } else if let format = TextPreviewView.format(for: r.item) {
             // Markdown / code / text: our renderer (with size guard) instead of Quick Look.
             if preview.content != .text(r.item.path) {

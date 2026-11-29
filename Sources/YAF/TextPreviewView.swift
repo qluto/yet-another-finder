@@ -11,7 +11,7 @@ final class TextPreviewView: NSView {
     private let info = NSTextField(labelWithString: "")
     private let banner = NSStackView()
     private let bannerLabel = NSTextField(wrappingLabelWithString: "")
-    private let renderButton = NSButton(title: "それでもレンダリング（r）", target: nil, action: nil)
+    private let renderButton = NSButton(title: L.renderAnyway, target: nil, action: nil)
     private let scroll = NSScrollView()
     private let textView: NSTextView
     private let queue = DispatchQueue(label: "yaf.text", qos: .userInitiated)
@@ -50,7 +50,7 @@ final class TextPreviewView: NSView {
         renderButton.target = self
         renderButton.action = #selector(forceRender)
         renderButton.refusesFirstResponder = true
-        let icon = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "注意")!)
+        let icon = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: L.warning)!)
         icon.contentTintColor = .systemOrange
         banner.setViews([icon, bannerLabel, renderButton], in: .leading)
         banner.orientation = .horizontal
@@ -97,9 +97,10 @@ final class TextPreviewView: NSView {
         let gen = generation
         currentPath = path
         isLoading = true
+        shown = nil
         textView.textStorage?.setAttributedString(NSAttributedString())
         banner.isHidden = true
-        info.stringValue = "読み込み中…"
+        info.stringValue = L.loading
         queue.async { [weak self] in
             let t0 = Date()
             let result = TextLoader.load(path: path, format: format)
@@ -137,39 +138,51 @@ final class TextPreviewView: NSView {
         }
     }
 
-    private func apply(result: TextLoader.Result, doc: TextDocument?, decision: RenderPolicy.Decision?, styled: NSAttributedString?) {
-        switch result {
-        case .binary:
-            info.stringValue = "バイナリデータのため表示しません"
-            return
-        case .unreadable(let e):
-            info.stringValue = "読み取れません: \(String(cString: strerror(e)))"
-            return
-        case .text:
-            break
-        }
-        guard let doc, let styled else { return }
-        let kind: String
-        switch doc.format {
-        case .markdown: kind = "Markdown"
-        case .code(let name): kind = name
-        case .plain: kind = "テキスト"
-        }
-        let lines = doc.totalLines.map { "\($0.formatted()) 行" } ?? "行数未計測"
-        info.stringValue = "\(kind) · \(lines) · \(Fmt.bytes(doc.fileBytes)) · \(doc.encodingName)"
+    private var shown: (result: TextLoader.Result, doc: TextDocument?, decision: RenderPolicy.Decision?, shownLines: Int)?
 
-        if case .suppressed(let reason)? = decision {
-            let shown = TextDocument.lineCount(styled.string)
-            bannerLabel.stringValue = "\(reason)。表示を速く保つためレンダリングを止め、先頭 \(shown.formatted()) 行をプレーンテキストで表示しています。"
-            banner.isHidden = false
-        } else {
-            banner.isHidden = true
-        }
+    private func apply(result: TextLoader.Result, doc: TextDocument?, decision: RenderPolicy.Decision?, styled: NSAttributedString?) {
+        shown = (result, doc, decision, styled.map { TextDocument.lineCount($0.string) } ?? 0)
+        refreshLabels()
+        guard let styled else { return }
         // Always wrap: with an unbounded container TextKit must lay out every line to find the
         // widest one (measured ~22 ms per 1,000 lines on the main thread); wrapping lays out only
         // the visible region (10,000 lines: 224 ms → 16 ms).
         textView.textStorage?.setAttributedString(styled)
         textView.scroll(.zero)
+    }
+
+    /// Info line, notice and button in the current language (also called on language change,
+    /// without re-rendering the text).
+    func refreshLabels() {
+        renderButton.title = L.renderAnyway
+        guard let shown else { return }
+        switch shown.result {
+        case .binary:
+            info.stringValue = L.binaryNotShown
+            banner.isHidden = true
+            return
+        case .unreadable(let e):
+            info.stringValue = L.cannotRead(String(cString: strerror(e)))
+            banner.isHidden = true
+            return
+        case .text:
+            break
+        }
+        guard let doc = shown.doc else { return }
+        let kind: String
+        switch doc.format {
+        case .markdown: kind = "Markdown"
+        case .code(let name): kind = name
+        case .plain: kind = L.plainText
+        }
+        let lines = doc.totalLines.map(L.lines) ?? L.linesUnknown
+        info.stringValue = "\(kind) · \(lines) · \(Fmt.bytes(doc.fileBytes)) · \(doc.encodingName)" + (doc.lossy ? L.lossySuffix : "")
+        if case .suppressed(let reason)? = shown.decision {
+            bannerLabel.stringValue = L.suppressedBanner(reason, shownLines: shown.shownLines)
+            banner.isHidden = false
+        } else {
+            banner.isHidden = true
+        }
     }
 
     // Self-test hooks

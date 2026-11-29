@@ -7,6 +7,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
+        NotificationCenter.default.addObserver(forName: L.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { NSApp.mainMenu = self?.makeMenu() }
+        }
         // Keep the on-disk thumbnail cache bounded (oldest first), off the launch path.
         let thumbs = Thumbnails.shared
         DispatchQueue.global(qos: .background).async { thumbs.trimDisk(maxBytes: 1 << 30) }
@@ -56,44 +59,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func makeMenu() -> NSMenu {
         let main = NSMenu()
-        let appItem = NSMenuItem()
-        main.addItem(appItem)
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About YAF", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide YAF", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "Quit YAF", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appItem.submenu = appMenu
-
-        let fileItem = NSMenuItem()
-        main.addItem(fileItem)
-        let fileMenu = NSMenu(title: "File")
-        fileMenu.addItem(withTitle: "New Window", action: #selector(newWindow(_:)), keyEquivalent: "n")
-        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        fileItem.submenu = fileMenu
-
+        func submenu(_ title: String, _ items: [NSMenuItem]) {
+            let holder = NSMenuItem()
+            let m = NSMenu(title: title)
+            items.forEach(m.addItem)
+            holder.submenu = m
+            main.addItem(holder)
+        }
+        func item(_ title: String, _ action: Selector?, _ key: String = "", target: AnyObject? = nil) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            i.target = target
+            return i
+        }
+        submenu("YAF", [
+            item(L.menuAbout, #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+            .separator(),
+            item(L.menuHide, #selector(NSApplication.hide(_:)), "h"),
+            item(L.menuQuit, #selector(NSApplication.terminate(_:)), "q"),
+        ])
+        submenu(L.menuFile, [
+            item(L.menuNewWindow, #selector(newWindow(_:)), "n", target: self),
+            item(L.menuCloseWindow, #selector(NSWindow.performClose(_:)), "w"),
+        ])
         // Standard Edit menu so the search field gets ⌘V/⌘A/undo and the IME behaves.
-        let editItem = NSMenuItem()
-        main.addItem(editItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        editItem.submenu = editMenu
-
-        let viewItem = NSMenuItem()
-        main.addItem(viewItem)
-        let viewMenu = NSMenu(title: "表示")
-        viewMenu.addItem(withTitle: "タイルを拡大", action: #selector(BrowserWindowController.zoomTilesIn(_:)), keyEquivalent: "+")
+        submenu(L.menuEdit, [
+            item(L.menuUndo, Selector(("undo:")), "z"),
+            item(L.menuCut, #selector(NSText.cut(_:)), "x"),
+            item(L.menuCopy, #selector(NSText.copy(_:)), "c"),
+            item(L.menuPaste, #selector(NSText.paste(_:)), "v"),
+            item(L.menuSelectAll, #selector(NSText.selectAll(_:)), "a"),
+        ])
         // ⌘= is the unshifted key on US layouts; keep it working without cluttering the menu.
-        let alt = viewMenu.addItem(withTitle: "タイルを拡大", action: #selector(BrowserWindowController.zoomTilesIn(_:)), keyEquivalent: "=")
-        alt.isHidden = true
-        alt.allowsKeyEquivalentWhenHidden = true
-        viewMenu.addItem(withTitle: "タイルを縮小", action: #selector(BrowserWindowController.zoomTilesOut(_:)), keyEquivalent: "-")
-        viewMenu.addItem(withTitle: "タイルを標準サイズに", action: #selector(BrowserWindowController.zoomTilesReset(_:)), keyEquivalent: "0")
-        viewItem.submenu = viewMenu
+        let zoomAlt = item(L.menuZoomIn, #selector(BrowserWindowController.zoomTilesIn(_:)), "=")
+        zoomAlt.isHidden = true
+        zoomAlt.allowsKeyEquivalentWhenHidden = true
+        let language = NSMenuItem(title: L.menuLanguage, action: nil, keyEquivalent: "")
+        let langMenu = NSMenu(title: L.menuLanguage)
+        for (title, value) in [(L.menuLanguageSystem, AppLanguage.system), (L.languageNameJA, .ja), (L.languageNameEN, .en)] {
+            let i = item(title, #selector(chooseLanguage(_:)), target: self)
+            i.representedObject = value.rawValue
+            i.state = L.setting == value ? .on : .off
+            langMenu.addItem(i)
+        }
+        language.submenu = langMenu
+        submenu(L.menuView, [
+            item(L.menuZoomIn, #selector(BrowserWindowController.zoomTilesIn(_:)), "+"),
+            zoomAlt,
+            item(L.menuZoomOut, #selector(BrowserWindowController.zoomTilesOut(_:)), "-"),
+            item(L.menuZoomReset, #selector(BrowserWindowController.zoomTilesReset(_:)), "0"),
+            .separator(),
+            language,
+        ])
         return main
+    }
+
+    /// Self-test hook.
+    func menuForTesting() -> NSMenu { makeMenu() }
+
+    @objc func chooseLanguage(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let lang = AppLanguage(rawValue: raw) else { return }
+        // Also steer AppKit's own strings (context menus, panels) on the next launch.
+        switch lang {
+        case .system: UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+        case .ja, .en: UserDefaults.standard.set([lang.rawValue], forKey: "AppleLanguages")
+        }
+        L.set(lang) // windows re-label themselves via L.didChange
     }
 }
