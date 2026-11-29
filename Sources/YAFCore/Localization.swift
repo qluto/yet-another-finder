@@ -97,8 +97,8 @@ public enum L {
           "Search below this folder (spaces = AND, an upper-case letter makes it case-sensitive)")
     }
     public static var keyHints: String {
-        t("で検索 · j/k 移動 · l/⏎ 開く · h 上へ · space Quick Look · tab フォルダ可視化 · v タイル⇄ツリーマップ · . 隠しファイル",
-          "search · j/k move · l/⏎ open · h up · space Quick Look · tab folder view · v tiles⇄treemap · . hidden files")
+        t("で検索 · j/k 移動 · l/⏎ 開く · h 上へ · space Quick Look · y シェルフ · p/P 貼り付け · v 表示切替 · . 隠しファイル",
+          "search · j/k move · l/⏎ open · h up · space Quick Look · y shelf · p/P paste · v view · . hidden files")
     }
     public static var searchHints: String {
         t("⏎ 移動 · ⌘⏎ 開く · ↑↓/⌃n⌃p 選択 · tab リストへ · esc 終了",
@@ -213,4 +213,81 @@ public enum L {
             ? "\(reason(r))。表示を速く保つためレンダリングを止め、先頭 \(num(shownLines)) 行をプレーンテキストで表示しています。"
             : "\(reason(r)). To keep things fast, rendering is off; showing the first \(en(shownLines, "line", "lines")) as plain text."
     }
+
+    // MARK: Shelf
+    public static func shelfTitle(_ n: Int) -> String { lang == .ja ? "シェルフ \(num(n)) 項目" : "Shelf · \(en(n, "item", "items"))" }
+    public static var shelfHints: String {
+        t("p ここにコピー · P ここに移動 · y 外す · X 空に · ドラッグで他のアプリへ",
+          "p copy here · P move here · y remove · X clear · drag to other apps")
+    }
+    public static var shelfDropHere: String { t("ドロップしてシェルフに追加", "Drop to add to the shelf") }
+    public static var measuring: String { t("計測中…", "measuring…") }
+    public static func shelfAdded(_ name: String, _ n: Int) -> String {
+        lang == .ja ? "シェルフに追加: \(name)（\(num(n)) 項目）" : "Added to shelf: \(name) (\(en(n, "item", "items")))"
+    }
+    public static func shelfRemoved(_ name: String, _ n: Int) -> String {
+        lang == .ja ? "シェルフから外しました: \(name)（残り \(num(n)) 項目）" : "Removed from shelf: \(name) (\(en(n, "item", "items")) left)"
+    }
+    public static func shelfAddedMany(_ added: Int, _ total: Int) -> String {
+        lang == .ja ? "\(num(added)) 項目をシェルフに追加（計 \(num(total)) 項目）" : "Added \(en(added, "item", "items")) to the shelf (\(num(total)) total)"
+    }
+    public static var shelfCleared: String { t("シェルフを空にしました", "Shelf cleared") }
+    public static var shelfEmpty: String { t("シェルフは空です（y で追加）", "The shelf is empty (y adds the item under the cursor)") }
+    public static func nothingToPaste(_ blocked: Int) -> String {
+        lang == .ja ? "貼り付けられる項目がありません（対象外 \(num(blocked)) 件）" : "Nothing to paste here (\(en(blocked, "item", "items")) not applicable)"
+    }
+    public static func pasteHeadline(_ mode: PasteMode, _ n: Int, _ dest: String) -> String {
+        switch (lang, mode) {
+        case (.ja, .copy): return "\(num(n)) 項目を「\(dest)」にコピー"
+        case (.ja, .move): return "\(num(n)) 項目を「\(dest)」に移動"
+        case (.en, .copy): return "Copy \(en(n, "item", "items")) to “\(dest)”"
+        case (.en, .move): return "Move \(en(n, "item", "items")) to “\(dest)”"
+        }
+    }
+    public static func spaceUse(_ need: String, _ free: String, _ pct: String) -> String {
+        t("\(need)（空き \(free) の \(pct)）", "\(need) (\(pct) of \(free) free)")
+    }
+    public static var sameVolumeMove: String { t("同じボリューム内の移動（容量は使いません）", "same-volume move (uses no space)") }
+    public static var notEnoughSpace: String { t("空き容量が足りません", "Not enough free space") }
+    public static func conflicts(_ n: Int) -> String { lang == .ja ? "同名あり \(num(n)) 件" : "\(en(n, "name", "names")) already here" }
+    public static func cloudDownload(_ n: Int, _ size: String) -> String {
+        lang == .ja ? "クラウドのみ \(num(n)) 件（\(size) をダウンロードしてから処理）" : "\(num(n)) cloud-only (downloads \(size) first)"
+    }
+    public static func notApplicable(_ n: Int) -> String { lang == .ja ? "対象外 \(num(n)) 件" : "\(num(n)) skipped (missing / into itself / already here)" }
+    public static var confirmKeysPlain: String { t("⏎ 実行 · esc 中止", "⏎ go · esc cancel") }
+    public static var confirmKeysConflict: String {
+        t("⏎ 両方残す（番号付き） · R 置き換え（元はゴミ箱へ） · S 同名をスキップ · esc 中止",
+          "⏎ keep both (numbered) · R replace (old → Trash) · S skip those · esc cancel")
+    }
+    public static func running(_ mode: PasteMode, _ done: Int, _ total: Int) -> String {
+        switch (lang, mode) {
+        case (.ja, .copy): return "コピー中 \(num(done))/\(num(total))"
+        case (.ja, .move): return "移動中 \(num(done))/\(num(total))"
+        case (.en, .copy): return "Copying \(num(done))/\(num(total))"
+        case (.en, .move): return "Moving \(num(done))/\(num(total))"
+        }
+    }
+    public static var runningKeys: String { t("esc キャンセル", "esc cancel") }
+    public static func pasted(_ mode: PasteMode, _ n: Int) -> String {
+        switch (lang, mode) {
+        case (.ja, .copy): return "\(num(n)) 項目をコピーしました · u で取り消し"
+        case (.ja, .move): return "\(num(n)) 項目を移動しました · u で取り消し"
+        case (.en, .copy): return "Copied \(en(n, "item", "items")) · u to undo"
+        case (.en, .move): return "Moved \(en(n, "item", "items")) · u to undo"
+        }
+    }
+    public static func failed(_ n: Int, _ first: String) -> String {
+        lang == .ja ? " · \(num(n)) 件失敗（\(first)）" : " · \(num(n)) failed (\(first))"
+    }
+    public static var cancelledSuffix: String { t(" · 途中でキャンセル", " · cancelled") }
+    public static var nothingToUndo: String { t("取り消せる操作はありません", "Nothing to undo") }
+    public static func undone(_ mode: PasteMode, _ n: Int) -> String {
+        switch (lang, mode) {
+        case (.ja, .copy): return "取り消しました: コピーした \(num(n)) 項目をゴミ箱へ"
+        case (.ja, .move): return "取り消しました: \(num(n)) 項目を元の場所へ"
+        case (.en, .copy): return "Undone: \(en(n, "copied item", "copied items")) moved to the Trash"
+        case (.en, .move): return "Undone: \(en(n, "item", "items")) moved back"
+        }
+    }
+    public static var busy: String { t("ファイル操作の実行中です", "A file operation is running") }
 }

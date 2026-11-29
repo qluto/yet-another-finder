@@ -16,6 +16,9 @@ final class KeyTableView: NSTableView {
     }
 
     @objc func copy(_ sender: Any?) { copyHandler?() }
+    /// Edit ▸ Undo (⌘Z) while the list has focus: undo the last paste.
+    var undoHandler: (() -> Void)?
+    @objc func undo(_ sender: Any?) { undoHandler?() }
 
     // Quick Look panel (QLPreviewPanelController informal protocol).
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
@@ -102,10 +105,18 @@ enum DateFmt {
 final class NameCell: NSTableCellView {
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    /// Accent bar on the leading edge: this item is on the shelf.
+    private let shelfMark = NSView()
 
     init() {
         super.init(frame: .zero)
         identifier = .init("nameCell")
+        shelfMark.wantsLayer = true
+        shelfMark.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        shelfMark.layer?.cornerRadius = 1.5
+        shelfMark.translatesAutoresizingMaskIntoConstraints = false
+        shelfMark.isHidden = true
+        addSubview(shelfMark)
         icon.translatesAutoresizingMaskIntoConstraints = false
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingHead
@@ -125,12 +136,19 @@ final class NameCell: NSTableCellView {
             label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            shelfMark.leadingAnchor.constraint(equalTo: leadingAnchor, constant: -2),
+            shelfMark.widthAnchor.constraint(equalToConstant: 3),
+            shelfMark.heightAnchor.constraint(equalToConstant: 16),
+            shelfMark.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(_ row: Row, searching: Bool) {
+    var isShelvedForTesting: Bool { !shelfMark.isHidden }
+
+    func configure(_ row: Row, searching: Bool, shelved: Bool = false) {
+        shelfMark.isHidden = !shelved
         icon.image = FileIcons.icon(for: row.item)
         let font = NSFont.systemFont(ofSize: 13)
         let para = NSMutableParagraphStyle()

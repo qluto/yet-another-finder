@@ -43,6 +43,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// Never quit in the middle of a copy/move: wait for it (its journal must reach the undo stack).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard ShelfStore.shared.busy else { return .terminateNow }
+        ShelfStore.shared.onIdle { NSApp.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
     @objc func newWindow(_ sender: Any?) {
         openWindow(at: controllers.last?.currentPath ?? NSHomeDirectory())
     }

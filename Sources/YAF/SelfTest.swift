@@ -11,6 +11,9 @@ enum SelfTest {
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-overview"), CommandLine.arguments.count > i + 1 {
             exit(overview(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-shelf"), CommandLine.arguments.count > i + 1 {
+            exit(shelf(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-language"), CommandLine.arguments.count > i + 1 {
             exit(language(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
         }
@@ -653,6 +656,49 @@ enum SelfTest {
         var worst = 0.0
         for name in ["containers", "empty", "many", "photos", "proj"] { worst = max(worst, select(name)) }
         report("worst stage-1 while moving", worst < 0.015, String(format: "%.2f ms", worst * 1000))
+        // --- Fable 3 & 4 ---
+        file("proj/package.json", #"{"name": "proj-web", "description": "Demo project"}"#)
+        file("proj/README.md", "# Proj\n\nA small demo used by the self-test.\n")
+        file("proj/web/package.json", "{}"); file("proj/web/index.ts")
+        file("proj/deep/main/java/com/app/Main.java"); file("proj/deep/main/java/com/app/Util.java")
+        c.perform(.parent); spin(0.1)
+        c.perform(.goHome); c.navigate(to: root, select: nil); spin(0.8) // re-index with the new files
+        let tableWait = Date()
+        while !c.folderTableReadyForTesting && Date().timeIntervalSince(tableWait) < 5 { spin(0.02) }
+        report("folder table built after indexing", c.folderTableReadyForTesting, String(format: "%.0f ms after walk", Date().timeIntervalSince(tableWait) * 1000))
+        // Holding j: pass folders faster than the 180 ms dwell → no README/manifest reads for them
+        c.resetDescribedFoldersForTesting()
+        for name in ["containers", "empty", "many"] { _ = select(name); spin(0.03) }
+        _ = select("proj")
+        let t2 = Date()
+        while (ov.stats == nil || ov.childExtras.isEmpty) && Date().timeIntervalSince(t2) < 2 { spin(0.005) }
+        report("stage 2 from folder table", ov.stats?.complete == true && Date().timeIntervalSince(t2) < 0.2,
+               String(format: "%.0f ms", Date().timeIntervalSince(t2) * 1000))
+        report("child badges (web → Node.js)", ov.childExtras["web"]?.badges == [.node], "\(ov.childExtras["web"]?.badges ?? [])")
+        report("single-child chain collapsed", ov.childExtras["deep"]?.chain == ["main", "java", "com", "app"], "\(ov.childExtras["deep"]?.chain ?? [])")
+        spin(0.4)
+        report("description after dwell", ov.description?.name == "proj-web" && ov.description?.summary == "Demo project"
+               && ov.description?.excerpt == "A small demo used by the self-test.", "\(String(describing: ov.description))")
+        // A folder never visited before: nothing is read until the cursor rests on it.
+        file("fresh/README.md", "# Fresh\n\nNever visited.\n")
+        c.navigate(to: root, select: "fresh"); _ = c.applyPreviewForTesting()
+        let immediate = ov.description
+        spin(0.4)
+        report("no description before dwell, then read", immediate == nil && ov.description?.name == "Fresh",
+               "before=\(immediate?.name ?? "nil") after=\(ov.description?.name ?? "nil")")
+        _ = select("proj"); spin(0.05)
+        let read = c.describedFoldersForTesting
+        report("folders passed quickly were not read", !read.contains(root + "/containers") && !read.contains(root + "/many"),
+               read.map { ($0 as NSString).lastPathComponent }.sorted().joined(separator: ","))
+        snapshot(window, c.preview, outDir + "/overview-fable34.png")
+        // J/K scroll a long text preview without moving focus
+        file("long.md", (0..<400).map { "Line \($0)" }.joined(separator: "\n\n"))
+        c.navigate(to: root, select: "long.md"); _ = c.applyPreviewForTesting(); spin(0.4)
+        let before = c.preview.textPreview.scrollOffset
+        c.perform(.scrollPreview(1)); let down = c.preview.textPreview.scrollOffset
+        c.perform(.scrollPreview(-1)); let up = c.preview.textPreview.scrollOffset
+        report("J/K scroll the text preview", down > before && up < down, String(format: "%.0f → %.0f → %.0f", before, down, up))
+        report("focus stays on the list", window.firstResponder === c.table, "\(String(describing: type(of: window.firstResponder)))")
         // Real folder snapshot (read-only)
         let real = (("~/dev/projects" as NSString).expandingTildeInPath as String)
         if fm.fileExists(atPath: real + "/yet-another-finder") {
@@ -666,6 +712,157 @@ enum SelfTest {
             }
             snapshot(rc.window!, rc.preview, outDir + "/overview-real.png")
         }
+        return ok
+    }
+
+    /// Shelf end to end in a temp tree, headless: y / Y / drop, p with conflicts, P, u, esc, persistence.
+    static func shelf(outDir: String) -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("yaf-shelf-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        func file(_ p: String, _ text: String = "x") {
+            try? fm.createDirectory(atPath: ((root + "/" + p) as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            fm.createFile(atPath: root + "/" + p, contents: Data(text.utf8))
+        }
+        func exists(_ p: String) -> Bool { fm.fileExists(atPath: root + "/" + p) }
+        func ls(_ p: String) -> [String] { ((try? fm.contentsOfDirectory(atPath: root + "/" + p)) ?? []).filter { !$0.hasPrefix(".") }.sorted() }
+        file("a/one.txt", "from a"); file("a/two.txt"); file("a/zzz.txt")
+        file("b/one.txt", "from b"); file("b/dir/x.txt")
+        file("dst/one.txt", "original")
+        let store = ShelfStore(defaultsKey: nil)
+        let trashDir = root + "/.trash"
+        try? fm.createDirectory(atPath: trashDir, withIntermediateDirectories: true)
+        store.trash = { url in // never the user's real Trash
+            let to = URL(fileURLWithPath: trashDir + "/" + UUID().uuidString + "-" + url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: to)
+            return to
+        }
+        let c = BrowserWindowController(path: root + "/a", shelf: store)
+        let window = c.window!
+        window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        func spin(_ t: Double) {
+            let end = Date().addingTimeInterval(t)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)); window.contentView!.layoutSubtreeIfNeeded() }
+        }
+        func waitIdle() {
+            let t0 = Date()
+            while Date().timeIntervalSince(t0) < 5 {
+                if case .idle = c.pasteState, !store.busy { break }
+                spin(0.01)
+            }
+            spin(0.05)
+        }
+        var ok = true
+        func report(_ name: String, _ cond: Bool, _ detail: String) {
+            ok = ok && cond
+            print("  \(cond ? "ok" : "NG") \(name): \(detail)")
+        }
+        spin(0.3)
+        report("bar hidden while the shelf is empty", c.shelfBar.isHidden, "hidden=\(c.shelfBar.isHidden)")
+        // y twice: gathers a run of rows (cursor advances after each add)
+        c.selectForTesting("one.txt")
+        c.perform(.toggleShelf); c.perform(.toggleShelf)
+        report("y y shelves one.txt and two.txt", store.shelf.paths == [root + "/a/one.txt", root + "/a/two.txt"], store.shelf.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ","))
+        report("cursor advanced past shelved rows", c.selectedName == "zzz.txt", c.selectedName ?? "nil")
+        report("shelved rows are marked", c.isRowMarkedForTesting("one.txt") && !c.isRowMarkedForTesting("zzz.txt"), "")
+        // Y on another folder: everything shown
+        c.navigate(to: root + "/b", select: nil)
+        c.perform(.shelveAll)
+        report("Y adds every row", store.shelf.count == 4, "\(store.shelf.count) items")
+        report("bar visible with count", !c.shelfBar.isHidden && c.shelfBar.titleText.hasPrefix(L.shelfTitle(4)), c.shelfBar.titleText)
+        let tm = Date()
+        while store.measure == nil && Date().timeIntervalSince(tm) < 2 { spin(0.01) }
+        report("measured recursively", store.measure?.files == 4, "\(store.measure?.files ?? -1) files, \(store.measure?.bytes ?? -1) bytes")
+        c.renderShelf()
+        snapshot(window, window.contentView!, outDir + "/shelf-bar.png")
+        // A second window on dst shares the shelf and sees pasted files.
+        let c2 = BrowserWindowController(path: root + "/dst", shelf: store)
+        // p with conflicts: confirm first
+        c.navigate(to: root + "/dst", select: nil)
+        c.perform(.paste(.copy))
+        var planConflicts = -1
+        if case .confirm(let plan) = c.pasteState { planConflicts = plan.conflicts }
+        report("p asks first (2 names already here)", planConflicts == 2 && ls("dst") == ["one.txt"], "conflicts=\(planConflicts) dst=\(ls("dst"))")
+        report("confirmation shows conflicts + keys", c.shelfBar.detailText.contains(L.conflicts(2)) && c.shelfBar.hintText == L.confirmKeysConflict,
+               c.shelfBar.detailText)
+        snapshot(window, window.contentView!, outDir + "/shelf-confirm.png")
+        // esc cancels without touching anything
+        _ = c.handlePasteKey(KeyPress(special: .escape))
+        report("esc cancels", { if case .idle = c.pasteState { return true }; return false }() && ls("dst") == ["one.txt"], "\(ls("dst"))")
+        // ⏎ = keep both
+        c.perform(.paste(.copy)); _ = c.handlePasteKey(KeyPress(special: .enter)); waitIdle()
+        report("⏎ copies, keeping both", ls("dst") == ["dir", "one 2.txt", "one 3.txt", "one.txt", "two.txt"], ls("dst").joined(separator: ","))
+        report("original untouched", (try? String(contentsOfFile: root + "/dst/one.txt", encoding: .utf8)) == "original", "")
+        report("list refreshed + first pasted item selected", c.rowNamesForTesting.contains("one 2.txt") && c.selectedName == "one 2.txt", c.selectedName ?? "nil")
+        report("other window refreshed", c2.rowNamesForTesting.contains("one 3.txt"), c2.rowNamesForTesting.joined(separator: ","))
+        report("status offers undo", c.statusTextForTesting == L.pasted(.copy, 4), c.statusTextForTesting)
+        // u
+        c.perform(.undo); waitIdle()
+        report("u removes the copies (to the Trash)", ls("dst") == ["one.txt"] && ls(".trash").count == 4, ls(".trash").joined(separator: ","))
+        // R = replace (old goes to the Trash; undo brings it back)
+        let small = Shelf.Item(path: root + "/a/one.txt", isDirectory: false)
+        store.update { $0.clear(); $0.add(small) }
+        c.perform(.paste(.copy)); _ = c.handlePasteKey(KeyPress("R")); waitIdle()
+        report("R replaces", (try? String(contentsOfFile: root + "/dst/one.txt", encoding: .utf8)) == "from a", ls("dst").joined(separator: ","))
+        c.perform(.undo); waitIdle()
+        report("u restores the replaced file", (try? String(contentsOfFile: root + "/dst/one.txt", encoding: .utf8)) == "original", "")
+        // P = move; shelf follows the files; u moves them back
+        store.update { $0.clear(); $0.add(contentsOf: [Shelf.Item(path: root + "/a/two.txt", isDirectory: false), Shelf.Item(path: root + "/b/dir", isDirectory: true)]) }
+        c.perform(.paste(.move)); _ = c.handlePasteKey(KeyPress(special: .enter)); waitIdle()
+        report("P moves", !exists("a/two.txt") && exists("dst/two.txt") && exists("dst/dir/x.txt"), ls("dst").joined(separator: ","))
+        report("shelf follows moved files", store.shelf.paths == [root + "/dst/two.txt", root + "/dst/dir"], store.shelf.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ","))
+        c.perform(.paste(.move))
+        report("moving again into the same folder is refused", { if case .idle = c.pasteState { return true }; return false }(), c.statusTextForTesting)
+        c.perform(.undo); waitIdle()
+        report("u moves them back", exists("a/two.txt") && exists("b/dir/x.txt") && !exists("dst/two.txt"), "")
+        report("shelf follows the undo", store.shelf.paths == [root + "/a/two.txt", root + "/b/dir"], "")
+        // "/" filter → Y shelves exactly the hits
+        store.update { $0.clear() }
+        c.navigate(to: root, select: nil); spin(0.4)
+        c.beginSearchForTesting("one")
+        let ts = Date()
+        // (the root listing also has 3 rows: wait for the hits themselves)
+        while c.rowNamesForTesting != ["one.txt", "one.txt", "one.txt"] && Date().timeIntervalSince(ts) < 3 { spin(0.02) }
+        window.makeFirstResponder(c.table) // Tab from the search field
+        c.perform(.shelveAll)
+        report("/ then Y shelves the search hits", Set(store.shelf.paths) == [root + "/a/one.txt", root + "/b/one.txt", root + "/dst/one.txt"],
+               store.shelf.paths.map { String($0.dropFirst(root.count)) }.joined(separator: ","))
+        store.update { $0.clear(); $0.add(contentsOf: [Shelf.Item(path: root + "/a/two.txt", isDirectory: false), Shelf.Item(path: root + "/b/dir", isDirectory: true)]) }
+        // ⌘Z from the Edit menu reaches the list
+        c.navigate(to: root + "/dst", select: nil)
+        c.perform(.paste(.copy)); _ = c.handlePasteKey(KeyPress(special: .enter)); waitIdle()
+        let beforeUndo = ls("dst")
+        window.makeFirstResponder(c.table)
+        let handled = window.firstResponder?.tryToPerform(Selector(("undo:")), with: nil) ?? false // menu path
+        waitIdle()
+        report("⌘Z (undo:) undoes the paste", handled && beforeUndo.contains("two.txt") && ls("dst") == ["one.txt"], "\(beforeUndo) → \(ls("dst"))")
+        // A window closed mid-operation: bookkeeping still happens (busy cleared, undo recorded)
+        do {
+            let cw = BrowserWindowController(path: root + "/dst", shelf: store)
+            cw.perform(.paste(.copy)); _ = cw.handlePasteKey(KeyPress(special: .enter))
+        } // cw released here, before the background copy reports back
+        let tw = Date()
+        while store.busy && Date().timeIntervalSince(tw) < 3 { spin(0.02) }
+        report("closing the window mid-paste doesn't wedge the shelf", !store.busy && store.undoStack.count >= 1 && ls("dst").contains("two.txt"),
+               "busy=\(store.busy) undo=\(store.undoStack.count)")
+        c.perform(.undo); waitIdle()
+        // drop from another app
+        c.shelve(urls: [URL(fileURLWithPath: root + "/a/zzz.txt")])
+        report("drop adds", store.shelf.count == 3 && store.shelf.contains(root + "/a/zzz.txt"), "\(store.shelf.count)")
+        // persistence
+        let key = "YAFShelfSelfTest-\(UUID().uuidString)"
+        let p1 = ShelfStore(defaultsKey: key)
+        p1.update { $0.add(contentsOf: store.shelf.items) }
+        let p2 = ShelfStore(defaultsKey: key)
+        UserDefaults.standard.removeObject(forKey: key)
+        report("shelf persists across launches", p2.shelf.paths == store.shelf.paths, "\(p2.shelf.count) items")
+        // X
+        c.perform(.clearShelf); spin(0.05)
+        report("X empties and hides the bar", store.shelf.isEmpty && c.shelfBar.isHidden, "")
+        report("nothing to undo", { c.perform(.undo); return c.statusTextForTesting == L.nothingToUndo }(), c.statusTextForTesting)
+        _ = c2
         return ok
     }
 }

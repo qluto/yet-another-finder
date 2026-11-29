@@ -26,5 +26,14 @@ import Testing
         #expect(run([KeyPress(" ")]) == [.quickLook])
         #expect(run([KeyPress("v")]) == [.toggleVizMode])
         #expect(run([KeyPress("r")]) == [.forceRender])
+        #expect(run([KeyPress("J"), KeyPress("K")]) == [.scrollPreview(1), .scrollPreview(-1)])
+        #expect(run([KeyPress("3"), KeyPress("J")]) == [.none, .scrollPreview(3)])
+    }
+
+    @Test func shelfKeys() {
+        var m = KeyMap()
+        let keys: [Character] = ["y", "Y", "X", "p", "P", "u"]
+        #expect(keys.map { m.handle(KeyPress($0)) } == [.toggleShelf, .shelveAll, .clearShelf, .paste(.copy), .paste(.move), .undo])
+        #expect(m.handle(KeyPress("c", .command)) == .copyPath) // path copy moved to ⌘C
     }
 }

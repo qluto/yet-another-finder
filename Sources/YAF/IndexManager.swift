@@ -7,6 +7,8 @@ import YAFCore
 @MainActor
 final class IndexManager {
     private(set) var index: FileIndex?
+    /// Per-folder aggregates, built once the walk completes (nil until then).
+    private(set) var table: FolderTable?
     private var cancel = CancelToken()
     private var includeHidden = false
     private var timer: Timer?
@@ -24,6 +26,7 @@ final class IndexManager {
         includeHidden = hidden
         let idx = FileIndex(root: path)
         index = idx
+        table = nil
         let opts = WalkOptions(includeHidden: hidden)
         DispatchQueue.global(qos: .userInitiated).async {
             ParallelWalker.walk(index: idx, options: opts, cancel: token)
@@ -38,9 +41,30 @@ final class IndexManager {
 
     private func tick(_ idx: FileIndex) {
         guard index === idx else { return }
-        let complete = idx.snapshot().complete
+        let snap = idx.snapshot()
         onProgress?()
-        if complete { timer?.invalidate(); timer = nil }
+        if snap.complete {
+            timer?.invalidate(); timer = nil
+            // One pass over the finished index; afterwards per-folder stats are table lookups.
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let built = FolderTable.build(snap)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.index === idx else { return }
+                        self.table = built
+                        self.onProgress?()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Files changed on disk: drop the index so the next `ensure` walks again.
+    func invalidate() {
+        cancel.cancel()
+        timer?.invalidate(); timer = nil
+        index = nil
+        table = nil
     }
 
     static func scope(of path: String, under root: String) -> String? {

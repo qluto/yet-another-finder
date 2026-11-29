@@ -117,3 +117,14 @@ struct AnyLister: DirectoryLister {
         base.forEachEntry(inDirectory: path, body)
     }
 }
+
+// Folder table: build once, then per-folder stats vs. a full scan.
+if let table = FolderTable.build(snap) {
+    print(String(format: "folder table: %d folders built in %.0f ms", table.folderCount, table.buildSeconds * 1000))
+    let scopes = [""] + snap.chunks.prefix(1).flatMap { c in (0..<min(c.count, 400)).filter { c.flags[$0].contains(.directory) }.prefix(3).map { c.path($0) } }
+    for scope in scopes {
+        let (_, scan) = time("") { DirectoryStats.compute(snapshot: snap, scope: scope) }
+        let (_, fast) = time("") { table.stats(scope: scope) }
+        print(String(format: "  scope %-40@ scan %7.2f ms  table %6.3f ms", (scope.isEmpty ? "(root)" : scope) as NSString, scan * 1000, fast * 1000))
+    }
+}

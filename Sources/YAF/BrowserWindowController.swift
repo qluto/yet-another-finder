@@ -63,6 +63,20 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private var lastStatsAt: [String: (Int, Date)] = [:]
     private var previewWork: DispatchWorkItem?
 
+    // Shelf
+    let shelfStore: ShelfStore
+    let shelfBar = ShelfBar()
+    private let shelfZone = ShelfDropZone()
+    private var shelfHeight: NSLayoutConstraint!
+    private var shelvedPaths: Set<String> = []
+    private var dropHover = false
+    enum PasteState {
+        case idle
+        case confirm(PastePlan)
+        case running(PasteMode, CancelToken, FileOpProgress?)
+    }
+    private(set) var pasteState = PasteState.idle
+
     // Views
     let table = KeyTableView()
     private let pathLabel = NSTextField(labelWithString: "")
@@ -83,8 +97,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         UserDefaults.standard.set(Double(previewWidth.constant), forKey: Self.previewWidthKey)
     }
 
-    init(path: String, select: String? = nil) {
+    init(path: String, select: String? = nil, shelf: ShelfStore = .shared) {
         currentPath = path
+        shelfStore = shelf
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -101,7 +116,19 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         NotificationCenter.default.addObserver(forName: L.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyLanguage() }
         }
+        NotificationCenter.default.addObserver(forName: ShelfStore.didChange, object: shelf, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.renderShelf() }
+        }
+        NotificationCenter.default.addObserver(forName: ShelfStore.filesChanged, object: nil, queue: .main) { [weak self] n in
+            let folders = n.userInfo?["folders"] as? Set<String> ?? []
+            let sender = (n.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, sender != ObjectIdentifier(self) else { return }
+                self.filesChanged(folders, select: nil)
+            }
+        }
         navigate(to: path, select: select, record: false)
+        renderShelf()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -147,6 +174,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         table.target = self
         table.keyHandler = { [weak self] e in self?.handleTableKey(e) ?? false }
         table.copyHandler = { [weak self] in self?.perform(.copyPath) }
+        table.undoHandler = { [weak self] in self?.perform(.undo) }
         table.previewController = self
         preview.textPreview.onForceRender = { [weak self] in self?.perform(.forceRender) }
 
@@ -210,7 +238,27 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             bottom.trailingAnchor.constraint(equalTo: bottomBox.trailingAnchor),
         ])
 
-        for v in [header, split, bottomBox] as [NSView] {
+        // Shelf strip + status bar share a drop zone for files dragged in from other apps.
+        for v in [shelfBar, bottomBox] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            shelfZone.addSubview(v)
+        }
+        shelfHeight = shelfBar.heightAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            shelfBar.topAnchor.constraint(equalTo: shelfZone.topAnchor),
+            shelfBar.leadingAnchor.constraint(equalTo: shelfZone.leadingAnchor),
+            shelfBar.trailingAnchor.constraint(equalTo: shelfZone.trailingAnchor),
+            shelfHeight,
+            bottomBox.topAnchor.constraint(equalTo: shelfBar.bottomAnchor),
+            bottomBox.leadingAnchor.constraint(equalTo: shelfZone.leadingAnchor),
+            bottomBox.trailingAnchor.constraint(equalTo: shelfZone.trailingAnchor),
+            bottomBox.bottomAnchor.constraint(equalTo: shelfZone.bottomAnchor),
+        ])
+        shelfBar.isHidden = true
+        shelfZone.ignoreSource = shelfBar
+        shelfZone.onHover = { [weak self] on in self?.dropHover = on; self?.renderShelf() }
+        shelfZone.onDrop = { [weak self] urls in self?.shelve(urls: urls) }
+        for v in [header, split, shelfZone] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }
@@ -222,10 +270,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             split.topAnchor.constraint(equalTo: header.bottomAnchor),
             split.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             split.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            split.bottomAnchor.constraint(equalTo: bottomBox.topAnchor),
-            bottomBox.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            bottomBox.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            bottomBox.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            split.bottomAnchor.constraint(equalTo: shelfZone.topAnchor),
+            shelfZone.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            shelfZone.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            shelfZone.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             bottomBox.heightAnchor.constraint(equalToConstant: 34),
         ])
         if ProcessInfo.processInfo.environment["YAF_DEBUG_WIDTH"] != nil {
@@ -266,6 +314,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         preview.tileGrid.updateHeader()
         preview.vizModel.languageTick += 1
         preview.overviewModel.languageTick += 1
+        renderShelf()
         if case .message = preview.content, selectedRow?.item.isDataless == true { applyPreview() }
     }
 
@@ -305,6 +354,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         applyPreview()
         return Date().timeIntervalSince(t0)
     }
+    var folderTableReadyForTesting: Bool { indexer.table != nil }
+    var describedFoldersForTesting: Set<String> { describedFolders }
+    func resetDescribedFoldersForTesting() { describedFolders.removeAll() }
+    var rowNamesForTesting: [String] { rows.map(\.item.name) }
+    func isRowMarkedForTesting(_ name: String) -> Bool {
+        guard let i = rows.firstIndex(where: { $0.item.name == name }) else { return false }
+        return (table.view(atColumn: 0, row: i, makeIfNecessary: true) as? NameCell)?.isShelvedForTesting ?? false
+    }
+    var statusTextForTesting: String { statusLabel.stringValue }
     func beginSearchForTesting(_ q: String) {
         perform(.beginSearch)
         searchField.stringValue = q
@@ -413,11 +471,35 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         case .nextVisualization:
             showFolderViz.toggle()
             updatePreview()
+        case .scrollPreview(let n):
+            switch preview.content {
+            case .text: preview.textPreview.scroll(pages: CGFloat(n) * 0.5)
+            case .tiles: preview.tileGrid.scroll(pages: CGFloat(n) * 0.5)
+            default: break // overview fits the pane; Quick Look scrolls itself with the mouse
+            }
         case .forceRender:
             if case .text(let p) = preview.content {
                 forcedRender.insert(p)
                 preview.textPreview.load(path: p, format: TextLoader.format(forExtension: (p as NSString).pathExtension) ?? .plain, force: true)
             }
+        case .toggleShelf:
+            guard let r = selectedRow else { return }
+            var added = false
+            shelfStore.update { added = $0.toggle(Shelf.Item(r.item)) }
+            let n = shelfStore.shelf.count
+            statusLabel.stringValue = added ? L.shelfAdded(r.item.name, n) : L.shelfRemoved(r.item.name, n)
+            if added { select(row: clamp(table.selectedRow + 1)) } // y y y … gathers a run of rows
+        case .shelveAll:
+            var added = 0
+            let new = rows.map { Shelf.Item($0.item) }
+            shelfStore.update { added = $0.add(contentsOf: new) }
+            statusLabel.stringValue = L.shelfAddedMany(added, shelfStore.shelf.count)
+        case .clearShelf:
+            guard !shelfStore.shelf.isEmpty else { return }
+            shelfStore.update { $0.clear() }
+            statusLabel.stringValue = L.shelfCleared
+        case .paste(let m): beginPaste(m)
+        case .undo: undoLastPaste()
         case .toggleVizMode:
             guard let target = vizTarget() else { return }
             // overview → size → tiles (tiles only if the folder has photos/videos) → overview …
@@ -456,6 +538,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private func handleTableKey(_ e: NSEvent) -> Bool {
         guard let key = KeyTranslation.keyPress(e) else { return false }
+        if handlePasteKey(key) { return true }
         if key.special == .escape {
             if mode == .search { endSearch(restore: true); return true }
             if showFolderViz { showFolderViz = false; updatePreview(); return true }
@@ -638,10 +721,26 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             model.stats = nil
         }
         let path = target.path
+        let table = indexer.table?.indexID == snap.indexID ? indexer.table : nil
+        // Child folders shown in the overview (first rows only), for badges / chain collapse.
+        let childDirs: [FileItem] = {
+            guard case .overview(let p) = preview.content, p == path, overview.showChildren else { return [] }
+            return overview.children.prefix(OverviewView.maxChildRows)
+                .filter { $0.isDirectory && !$0.isPackage && !$0.isDataless && !$0.isSymlink }
+        }()
+        let hidden = includeHidden
         statsQueue.async { [weak self] in
-            // Stage 2: index aggregates (counts, composition, recent) + git branch (tiny file read).
-            let stats = DirectoryStats.compute(snapshot: snap, scope: scope)
+            // Stage 2: index aggregates (from the folder table once the index is complete — a
+            // lookup instead of a full scan), git branch, and per-child badges / chains.
+            let stats = table?.stats(scope: scope) ?? DirectoryStats.compute(snapshot: snap, scope: scope)
             let branch = GitInfo.branch(inFolder: path)
+            var extras: [String: OverviewModel.ChildExtra] = [:]
+            for child in childDirs {
+                let entries = DirectoryListing.list(child.path, includeHidden: true).items
+                let badges = FolderProfile.detect(entries, includeHidden: hidden).badges
+                let chain = FolderChain.collapse(child.path, includeHidden: hidden)
+                if !badges.isEmpty || !chain.isEmpty { extras[child.name] = .init(badges: badges, chain: chain) }
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.statsGen == gen else { return }
@@ -652,6 +751,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
                         overview.stats = stats
                         overview.childInfo = Dictionary(stats.children.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
                         overview.branch = branch
+                        if !childDirs.isEmpty { overview.childExtras = extras }
                     }
                 }
             }
@@ -664,7 +764,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         let ov = preview.overviewModel
         func resetOverview(_ state: OverviewModel.State) {
             if case .overview(let p) = preview.content, p == target.path {} else {
-                ov.stats = nil; ov.childInfo = [:]; ov.branch = nil
+                ov.stats = nil; ov.childInfo = [:]; ov.branch = nil; ov.childExtras = [:]; ov.description = nil
             }
             ov.title = target.title
             ov.state = state
@@ -709,7 +809,39 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             ov.folderMTime = max(target.item?.mtime ?? 0, visible.map(\.mtime).max() ?? 0)
             preview.show(.overview(target.path))
             refreshViz(force: true)
+            scheduleDescription(for: target.path, entries: all)
         }
+    }
+
+    private var descriptionWork: DispatchWorkItem?
+    private var descriptionCache: [String: FolderDescription?] = [:] // key: folder + README/manifest size·mtime
+    private var describedFolders: Set<String> = []                    // folders whose files were actually read
+
+    /// Stage 3: only when the cursor rests (180 ms) do we open README / manifests — holding `j`
+    /// over many folders never reads files.
+    private func scheduleDescription(for path: String, entries: [FileItem]) {
+        descriptionWork?.cancel()
+        let key = FolderDescription.cacheKey(folder: path, entries: entries)
+        if let cached = descriptionCache[key] { preview.overviewModel.description = cached; return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, case .overview(let p) = self.preview.content, p == path else { return }
+                self.statsQueue.async { [weak self] in
+                    let desc = FolderDescription.read(folder: path, entries: entries)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            if self.descriptionCache.count > 2_000 { self.descriptionCache.removeAll() } // bounded
+                            self.descriptionCache[key] = desc
+                            self.describedFolders.insert(path)
+                            if case .overview(let p) = self.preview.content, p == path { self.preview.overviewModel.description = desc }
+                        }
+                    }
+                }
+            }
+        }
+        descriptionWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
     }
 
     func updatePreview() {
@@ -781,7 +913,7 @@ extension BrowserWindowController: NSTableViewDataSource, NSTableViewDelegate {
         switch col.identifier.rawValue {
         case "name":
             let cell = tableView.makeView(withIdentifier: .init("nameCell"), owner: nil) as? NameCell ?? NameCell()
-            cell.configure(r, searching: mode == .search)
+            cell.configure(r, searching: mode == .search, shelved: shelvedPaths.contains(r.item.path))
             return cell
         case "size":
             let cell = TextCell.make(tableView, id: "sizeCell", alignment: .right)
@@ -863,5 +995,206 @@ extension BrowserWindowController: NSMenuItemValidation {
         case #selector(zoomTilesIn(_:)), #selector(zoomTilesOut(_:)), #selector(zoomTilesReset(_:)): return tilesShown
         default: return true
         }
+    }
+}
+
+// MARK: - Shelf: y / Y / X, p / P with confirmation, u
+
+extension BrowserWindowController {
+    func renderShelf() {
+        let shelf = shelfStore.shelf
+        let newPaths = Set(shelf.paths)
+        if newPaths != shelvedPaths {
+            shelvedPaths = newPaths
+            table.reloadData(forRowIndexes: IndexSet(integersIn: 0..<rows.count), columnIndexes: [0])
+        }
+        let prompt: ShelfBar.Prompt?
+        switch pasteState {
+        case .idle: prompt = dropHover ? .drop : nil
+        case .confirm(let plan): prompt = confirmPrompt(plan)
+        case .running(let m, _, let p):
+            let total = shelfStore.measure?.bytes ?? 0
+            let done = p?.itemsDone ?? 0, items = p?.itemsTotal ?? 0
+            var text = L.running(m, done, items)
+            if let p, total > 0, p.bytesDone > 0 { text += " · \(Fmt.bytes(p.bytesDone)) / \(Fmt.bytes(total))" }
+            if let p, !p.current.isEmpty { text += " · " + p.current }
+            let fraction: Double? = total > 0 && (p?.bytesDone ?? 0) > 0
+                ? min(1, Double(p!.bytesDone) / Double(total))
+                : items > 0 ? Double(done) / Double(items) : nil
+            prompt = .running(text: text, fraction: fraction)
+        }
+        let visible = !shelf.isEmpty || prompt != nil
+        shelfBar.isHidden = !visible
+        shelfHeight.constant = visible ? 48 : 0
+        shelfBar.render(shelf: shelf, measure: shelfStore.measure, prompt: prompt)
+    }
+
+    /// Files dropped from another app.
+    func shelve(urls: [URL]) {
+        let items = urls.map { u in
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir)
+            return Shelf.Item(path: u.standardizedFileURL.path, isDirectory: isDir.boolValue)
+        }
+        var added = 0
+        shelfStore.update { added = $0.add(contentsOf: items) }
+        statusLabel.stringValue = L.shelfAddedMany(added, shelfStore.shelf.count)
+    }
+
+    private func confirmPrompt(_ plan: PastePlan) -> ShelfBar.Prompt {
+        let dest = (plan.destination as NSString).lastPathComponent
+        var details: [(String, Bool)] = []
+        let sameVolume = plan.mode == .move && plan.entries.allSatisfy { e in
+            e.blocked != nil || Self.device(e.source) == Self.device(plan.destination)
+        }
+        if sameVolume {
+            details.append((L.sameVolumeMove, false))
+        } else if let m = shelfStore.measure {
+            let free = (try? URL(fileURLWithPath: plan.destination)
+                .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
+            if free > 0 {
+                let pct = Double(m.bytes) / Double(free)
+                let pctText = pct < 0.001 ? "<0.1%" : String(format: "%.1f%%", pct * 100)
+                details.append((L.spaceUse(Fmt.bytes(m.bytes), Fmt.bytes(free), pctText), pct > 0.9))
+                if m.bytes > free { details.append((L.notEnoughSpace, true)) }
+            } else {
+                details.append((Fmt.bytes(m.bytes), false))
+            }
+            if m.datalessFiles > 0 { details.append((L.cloudDownload(m.datalessFiles, Fmt.bytes(m.datalessBytes)), true)) }
+        } else {
+            details.append((L.measuring, false))
+        }
+        if plan.conflicts > 0 { details.append((L.conflicts(plan.conflicts), true)) }
+        if plan.blocked > 0 { details.append((L.notApplicable(plan.blocked), true)) }
+        return .confirm(headline: L.pasteHeadline(plan.mode, plan.actionable, dest), details: details,
+                        keys: plan.conflicts > 0 ? L.confirmKeysConflict : L.confirmKeysPlain)
+    }
+
+    private static func device(_ path: String) -> dev_t? {
+        var st = stat()
+        return lstat(path, &st) == 0 ? st.st_dev : nil
+    }
+
+    func beginPaste(_ mode: PasteMode) {
+        guard case .idle = pasteState else { return }
+        guard !shelfStore.busy else { statusLabel.stringValue = L.busy; return }
+        guard !shelfStore.shelf.isEmpty else { statusLabel.stringValue = L.shelfEmpty; return }
+        let plan = PastePlan.make(items: shelfStore.shelf.items, into: currentPath, mode: mode)
+        guard plan.actionable > 0 else { statusLabel.stringValue = L.nothingToPaste(plan.blocked); return }
+        pasteState = .confirm(plan)
+        renderShelf()
+    }
+
+    /// Keys while a paste is waiting for confirmation or running. Returns true if consumed.
+    func handlePasteKey(_ key: KeyPress) -> Bool {
+        switch pasteState {
+        case .idle: return false
+        case .running(_, let token, _):
+            if key.special == .escape { token.cancel() }
+            return true // the list stays put while files move
+        case .confirm(let plan):
+            if key.special == .escape {
+                pasteState = .idle; renderShelf()
+            } else if key.special == .enter {
+                runPaste(plan, .keepBoth)
+            } else if plan.conflicts > 0, let c = key.character, c == "R" || c == "S" {
+                runPaste(plan, c == "R" ? .replace : .skip)
+            }
+            return true
+        }
+    }
+
+    func runPaste(_ plan: PastePlan, _ policy: ConflictPolicy) {
+        let steps = plan.steps(policy)
+        guard !steps.isEmpty, !shelfStore.busy else {
+            if shelfStore.busy { statusLabel.stringValue = L.busy } // another window started one
+            pasteState = .idle; renderShelf(); return
+        }
+        let token = CancelToken()
+        pasteState = .running(plan.mode, token, nil)
+        shelfStore.busy = true
+        renderShelf()
+        let throttle = ProgressThrottle()
+        let trash = shelfStore.trash
+        let store = shelfStore
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = FileOperator.run(steps, mode: plan.mode, destination: plan.destination, cancel: token,
+                                          trash: trash, progress: { p in
+                guard throttle.shouldSend() else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, case .running(let m, let t, _) = self.pasteState, t === token else { return }
+                        self.pasteState = .running(m, t, p)
+                        self.renderShelf()
+                    }
+                }
+            })
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let folders = store.finishPaste(plan, result, sender: self ?? store)
+                    self?.finishPaste(plan, result, folders)
+                }
+            }
+        }
+    }
+
+    private func finishPaste(_ plan: PastePlan, _ result: FileOpResult, _ folders: Set<String>) {
+        pasteState = .idle
+        var msg = L.pasted(plan.mode, result.journal.targets.count)
+        if let f = result.failures.first {
+            msg += L.failed(result.failures.count, "\((f.path as NSString).lastPathComponent): \(f.message)")
+        }
+        if result.cancelled { msg += L.cancelledSuffix }
+        filesChanged(folders, select: result.journal.targets.first.map { ($0 as NSString).lastPathComponent })
+        renderShelf()
+        statusLabel.stringValue = msg
+    }
+
+    func undoLastPaste() {
+        guard case .idle = pasteState, !shelfStore.busy else { statusLabel.stringValue = L.busy; return }
+        guard let j = shelfStore.popUndo() else { statusLabel.stringValue = L.nothingToUndo; return }
+        shelfStore.busy = true
+        let trash = shelfStore.trash
+        let store = shelfStore
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let failures = FileOperator.undo(j, trash: trash)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let folders = store.finishUndo(j, sender: self ?? store)
+                    guard let self else { return }
+                    self.filesChanged(folders, select: nil)
+                    var msg = L.undone(j.mode, j.targets.count)
+                    if let f = failures.first {
+                        msg += L.failed(failures.count, "\((f.path as NSString).lastPathComponent): \(f.message)")
+                    }
+                    self.statusLabel.stringValue = msg
+                }
+            }
+        }
+    }
+
+    /// Something changed on disk under these folders: refresh the listing and re-index if affected.
+    func filesChanged(_ folders: Set<String>, select name: String?) {
+        guard let root = indexer.index?.root ?? Optional(currentPath) else { return }
+        let rootPrefix = root == "/" ? "/" : root + "/"
+        let touchesIndex = folders.contains { $0 == root || $0.hasPrefix(rootPrefix) }
+        let touchesView = folders.contains { $0 == currentPath || $0.hasPrefix(currentPath == "/" ? "/" : currentPath + "/") }
+        if touchesIndex { indexer.invalidate() }
+        guard touchesView || touchesIndex else { return }
+        if mode == .search { endSearch(restore: false) }
+        navigate(to: currentPath, select: name ?? selectedRow?.item.name, record: false)
+    }
+}
+
+/// At most ~20 UI updates per second from a busy copy.
+final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = Date.distantPast
+    func shouldSend() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        guard now.timeIntervalSince(last) > 0.05 else { return false }
+        last = now
+        return true
     }
 }

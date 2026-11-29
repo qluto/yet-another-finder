@@ -186,6 +186,9 @@ final class TileGridView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
+    func scroll(pages: CGFloat) { scroll.scroll(pages: pages) }
+    var scrollOffset: CGFloat { scroll.scrollOffset }
+
     // Self-test hooks.
     var columns: Int { layout.grid.columns }
     var clipBounds: NSRect { scroll.contentView.bounds }

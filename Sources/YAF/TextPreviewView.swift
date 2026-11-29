@@ -185,6 +185,9 @@ final class TextPreviewView: NSView {
         }
     }
 
+    func scroll(pages: CGFloat) { scroll.scroll(pages: pages) }
+    var scrollOffset: CGFloat { scroll.scrollOffset }
+
     // Self-test hooks
     var bannerVisible: Bool { !banner.isHidden }
     var infoText: String { info.stringValue }

@@ -42,6 +42,13 @@ public enum BrowserAction: Equatable, Sendable {
     case nextVisualization
     case toggleVizMode      // treemap ⇄ photo tiles
     case forceRender        // render a text preview that was suppressed for size
+    case scrollPreview(Int) // J / K: half a page in the preview, focus stays in the list
+    // Shelf (vim registers for files): yank onto it, put its contents here
+    case toggleShelf        // y: add / remove the item under the cursor
+    case shelveAll          // Y: every row shown (e.g. all search results)
+    case clearShelf         // X
+    case paste(PasteMode)   // p copy here / P move here (asks first)
+    case undo               // u: reverse the last paste
 }
 
 /// Normal-mode keyboard state machine (vim-like with macOS fallbacks).
@@ -85,6 +92,7 @@ public struct KeyMap: Sendable {
             case "[": return .back
             case "]": return .forward
             case "c": return .copyPath
+            case "z": return .undo
             case "f": return .beginSearch
             case "r": return .revealInFinder
             case ".", ">": return .toggleHidden
@@ -122,7 +130,12 @@ public struct KeyMap: Sendable {
         case "/": return .beginSearch
         case ".": return .toggleHidden
         case "o": return .openExternally
-        case "y": return .copyPath
+        case "y": return .toggleShelf
+        case "Y": return .shelveAll
+        case "X": return .clearShelf
+        case "p": return .paste(.copy)
+        case "P": return .paste(.move)
+        case "u": return .undo
         case "~": return .goHome
         case "H": return .back
         case "L": return .forward
@@ -130,6 +143,8 @@ public struct KeyMap: Sendable {
         case " ": return .quickLook
         case "v": return .toggleVizMode
         case "r": return .forceRender
+        case "J": return .scrollPreview(n)
+        case "K": return .scrollPreview(-n)
         default: return .none
         }
     }

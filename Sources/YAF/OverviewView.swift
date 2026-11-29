@@ -17,7 +17,16 @@ final class OverviewModel {
     var stats: DirectoryStats?
     var childInfo: [String: DirectoryStats.Child] = [:]
     var folderMTime: Int64 = 0
+    /// Stage 3 (after the cursor rests): manifest name/summary + README opening.
+    var description: FolderDescription?
+    /// Stage 2, per visible child folder: badges and a collapsed single-child chain.
+    var childExtras: [String: ChildExtra] = [:]
     var languageTick = 0
+
+    struct ChildExtra: Equatable {
+        var badges: [FolderProfile.Badge]
+        var chain: [String]
+    }
 }
 
 struct OverviewView: View {
@@ -39,6 +48,7 @@ struct OverviewView: View {
                     if model.showChildren { children }
                     composition
                     recent
+                    if let d = model.description { describe(d) }
                     sizeMap
                 }
             }
@@ -93,8 +103,10 @@ struct OverviewView: View {
             ForEach(model.children.prefix(rows), id: \.path) { item in
                 HStack(spacing: 6) {
                     Image(nsImage: FileIcons.icon(for: item)).resizable().frame(width: 14, height: 14)
-                    Text(item.name + (item.isDirectory && !item.isPackage ? "/" : ""))
-                        .lineLimit(1).truncationMode(.middle)
+                    name(item)
+                    ForEach(model.childExtras[item.name]?.badges.prefix(2).map { $0 } ?? [], id: \.self) { b in
+                        miniBadge(L.badge(b))
+                    }
                     Spacer(minLength: 8)
                     Text(detail(item)).foregroundStyle(.secondary).monospacedDigit()
                     Text(Fmt.relative(mtime(item))).foregroundStyle(.tertiary).frame(width: 96, alignment: .trailing)
@@ -107,6 +119,43 @@ struct OverviewView: View {
             }
         }
         .frame(height: CGFloat(min(model.children.count, Self.maxChildRows)) * Self.rowHeight, alignment: .top)
+    }
+
+    /// Child name; a single-child chain is shown as one path (`src/main/java/`).
+    private func name(_ item: FileItem) -> some View {
+        let isDir = item.isDirectory && !item.isPackage
+        let chain = model.childExtras[item.name]?.chain ?? []
+        let rest = Text(chain.isEmpty ? "" : chain.joined(separator: "/") + "/").foregroundStyle(.secondary)
+        return Text("\(item.name + (isDir ? "/" : ""))\(rest)")
+            .lineLimit(1).truncationMode(.middle)
+    }
+
+    private func miniBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+            .foregroundStyle(Color.accentColor)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    // E: what the folder says about itself (README / manifest), read only after the cursor rests.
+    private func describe(_ d: FolderDescription) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if let name = d.name { Text(name).font(.callout.weight(.semibold)).lineLimit(1) }
+                if let summary = d.summary { Text(summary).font(.callout).foregroundStyle(.secondary).lineLimit(1) }
+                Spacer(minLength: 6)
+                Text(d.sources.joined(separator: " · ")).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+            }
+            if let excerpt = d.excerpt {
+                Text(excerpt).font(.callout).foregroundStyle(.secondary).lineLimit(4).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
     }
 
     private func detail(_ item: FileItem) -> String {
