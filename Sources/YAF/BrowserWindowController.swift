@@ -78,7 +78,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         UserDefaults.standard.set(Double(previewWidth.constant), forKey: Self.previewWidthKey)
     }
 
-    init(path: String) {
+    init(path: String, select: String? = nil) {
         currentPath = path
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -93,7 +93,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         window.setFrameAutosaveName("YAFBrowser")
         if !window.setFrameUsingName("YAFBrowser") { window.center() }
         indexer.onProgress = { [weak self] in self?.indexProgressed() }
-        navigate(to: path, select: nil, record: false)
+        navigate(to: path, select: select, record: false)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -261,6 +261,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Navigation
 
     var selectedName: String? { selectedRow?.item.name }
+
+    /// Shows `folder` (recording history if it's a different one) and selects `name` in it.
+    func show(folder: String, select name: String?) {
+        if folder != currentPath || name != nil {
+            navigate(to: folder, select: name)
+        }
+    }
 
     private var selectedRow: Row? {
         let r = table.selectedRow

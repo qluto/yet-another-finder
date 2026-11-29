@@ -5,7 +5,8 @@
 ## 使い方
 
 ```sh
-./scripts/bundle.sh                     # build/YAF.app を作る（release, ad-hoc 署名）
+./scripts/install.sh                    # ビルド → /Applications/YAF.app に入れ替え → ~/.local/bin/yaf を作成
+./scripts/bundle.sh                     # build/YAF.app を作るだけ（release, Developer ID 署名）
 open build/YAF.app --args ~/dev         # 開くフォルダを指定して起動
 swift test                              # コアのテスト（UI なしで実行）
 swift run -c release yaf-bench ~/dev    # 走査・検索のベンチマーク
@@ -26,6 +27,25 @@ swift run -c release yaf-bench ~/dev    # 走査・検索のベンチマーク
 | `.` | 隠しファイルの表示切り替え |
 | `y`（`⌘C`）, `o`, `R` | パスをコピー、既定のアプリで開く、Finder で表示 |
 | `H` / `L`（`⌘[` `⌘]`）, `~` | 戻る・進む、ホームへ |
+
+## ターミナルから開く（`yaf`）
+
+```sh
+yaf ~/dev          # フォルダを開く（同じフォルダのウィンドウがあればそれを前面に）
+yaf README.md      # そのファイルがあるフォルダを、ファイルを選択した状態で開く（open -R 相当）
+yaf                # カレントディレクトリ
+yaf -g ~/Pictures  # YAF を前面に出さずに開く
+```
+
+- YAF が起動していてもいなくても使える。パスは起動引数ではなく `yaf://open?path=…`（ファイルの場合は `reveal`）という URL として `open -a` で渡す
+- コマンドの実体は `YAF.app/Contents/Resources/yaf` にあり、`~/.local/bin/yaf` はそこへのシンボリックリンク。アプリを入れ替えるとコマンドも一緒に更新される（`YAF_APP` で別のアプリを指定できる）
+- `yaf://` は他のアプリやブラウザからも呼べるが、できるのは「フォルダを表示する」ことだけ（読み取り専用）
+
+## 署名
+
+- `scripts/bundle.sh` は、キーチェーンにある最初の「Developer ID Application」証明書で署名する（hardened runtime と secure timestamp 付き）。別の証明書を使うときは `YAF_SIGN_IDENTITY` で指定する。証明書が見つからなければアドホック署名にする
+- Developer ID で署名すると、作り直してもアプリの同一性（バンドル ID ＋チーム ID）が変わらないため、フォルダへのアクセス許可などを毎回聞かれずに済む
+- 公証（notarization）はしていない。自分の Mac でビルドしたものはそのまま起動できるが、他の Mac に配るときは公証が必要
 
 ## 注意
 

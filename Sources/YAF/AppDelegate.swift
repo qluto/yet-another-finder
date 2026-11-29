@@ -1,4 +1,5 @@
 import AppKit
+import YAFCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -10,9 +11,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let thumbs = Thumbnails.shared
         DispatchQueue.global(qos: .background).async { thumbs.trimDisk(maxBytes: 1 << 30) }
         let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
-        let start = args.first.map { ($0 as NSString).expandingTildeInPath } ?? NSHomeDirectory()
-        openWindow(at: start)
-        NSApp.activate()
+        if let path = args.first {
+            // Dev path: binary run directly (`YAF ~/dev`), not through Launch Services.
+            openWindow(at: (path as NSString).expandingTildeInPath)
+            NSApp.activate()
+            return
+        }
+        // Launched to handle yaf:// URLs (the `yaf` command): those open their own windows.
+        let isDefaultLaunch = notification.userInfo?["NSApplicationLaunchIsDefaultLaunchKey"] as? Bool ?? true
+        if isDefaultLaunch && controllers.isEmpty {
+            openWindow(at: NSHomeDirectory())
+        }
+    }
+
+    /// `yaf <path>` → yaf://open|reveal?path=… (works whether or not YAF was already running).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard let req = LaunchRequest(url: url) else { continue }
+            let (folder, select) = req.target
+            if let existing = controllers.first(where: { $0.currentPath == folder && $0.window?.isVisible == true }) {
+                existing.show(folder: folder, select: select)
+                existing.showWindow(nil)
+            } else {
+                openWindow(at: folder, select: select)
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -21,10 +44,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openWindow(at: controllers.last?.currentPath ?? NSHomeDirectory())
     }
 
-    private func openWindow(at path: String) {
-        let c = BrowserWindowController(path: path)
+    private func openWindow(at path: String, select: String? = nil) {
+        let c = BrowserWindowController(path: path, select: select)
         controllers.append(c)
         c.showWindow(nil)
+        // Forget closed windows so they are neither reused nor kept alive.
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: c.window, queue: .main) { [weak self, weak c] _ in
+            MainActor.assumeIsolated { self?.controllers.removeAll { $0 === c } }
+        }
     }
 
     private func makeMenu() -> NSMenu {

@@ -1,0 +1,59 @@
+#!/bin/zsh
+# yaf — open folders in YAF from the terminal, like `open` does for Finder.
+#
+#   yaf [-g] [path ...]
+#     folder  → open it in YAF (an existing window on that folder is brought forward)
+#     file    → open its folder with the file selected (like `open -R`)
+#     (none)  → the current directory
+#     -g      → don't bring YAF to the front
+#
+# Works whether or not YAF is running: paths are delivered as yaf:// URLs through
+# Launch Services (`open -a`), not as launch arguments.
+set -euo pipefail
+
+self=${0:A}   # resolved before any function runs ($0 is the function name inside functions)
+usage() { sed -n '2,11s/^# \{0,1\}//p' "$self"; }
+
+open_flags=()
+while (( $# )); do
+  case $1 in
+    -g) open_flags+=(-g); shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) print -u2 "yaf: unknown option: $1"; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+(( $# )) || set -- .
+
+# The app that contains this script (works through the ~/.local/bin symlink), unless overridden.
+app=${YAF_APP:-${self:h:h:h}}
+[[ ${app:e} == app && -d $app ]] || app=/Applications/YAF.app
+[[ -d $app ]] || { print -u2 "yaf: YAF.app not found (set YAF_APP)"; exit 1; }
+
+# Percent-encode a path byte by byte (UTF-8 safe).
+encode() {
+  local LC_ALL=C s=$1 out= c
+  local -i i
+  for (( i = 1; i <= ${#s}; i++ )); do
+    c=${s[i]}
+    case $c in
+      [a-zA-Z0-9/._~-]) out+=$c ;;
+      *) out+=$(printf '%%%02X' "'$c") ;;
+    esac
+  done
+  print -r -- $out
+}
+
+urls=()
+for p in "$@"; do
+  if [[ ! -e $p && ! -L $p ]]; then
+    print -u2 "yaf: $p: No such file or directory"
+    exit 1
+  fi
+  abs=${p:a}   # absolute, '.'/'..' removed, symlinks kept (show what the user typed)
+  if [[ -d $abs && ${abs:e} != app ]]; then action=open; else action=reveal; fi
+  urls+=("yaf://$action?path=$(encode $abs)")
+done
+
+exec open -a "$app" "${open_flags[@]}" "${urls[@]}"

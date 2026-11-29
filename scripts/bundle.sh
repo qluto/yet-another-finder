@@ -1,5 +1,9 @@
 #!/bin/zsh
-# Builds YAF in release mode and wraps it into build/YAF.app (ad-hoc signed).
+# Builds YAF in release mode and wraps it into build/YAF.app.
+# Signing: $YAF_SIGN_IDENTITY if set, else the first "Developer ID Application" identity in the
+# keychain (hardened runtime + secure timestamp, notarization-ready), else ad-hoc as a fallback.
+# A stable Developer ID keeps the app's code identity across rebuilds, so macOS privacy grants
+# (folder access etc.) survive updates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 swift build -c release --product YAF
@@ -21,7 +25,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLName</key><string>dev.qluto.yaf</string>
+    <key>CFBundleURLSchemes</key><array><string>yaf</string></array>
+  </dict></array>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP"
+# Command-line launcher, shipped inside the app so it always matches this build.
+mkdir -p "$APP/Contents/Resources"
+cp scripts/yaf "$APP/Contents/Resources/yaf"
+chmod +x "$APP/Contents/Resources/yaf"
+IDENTITY="${YAF_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -nE 's/.*"(Developer ID Application:[^"]*)".*/\1/p' | head -1)}"
+if [[ -n "$IDENTITY" ]]; then
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+  echo "signed with: $IDENTITY"
+else
+  echo "warning: no Developer ID identity found; signing ad-hoc" >&2
+  codesign --force --sign - "$APP"
+fi
+codesign --verify --strict "$APP"
 echo "built $APP"
