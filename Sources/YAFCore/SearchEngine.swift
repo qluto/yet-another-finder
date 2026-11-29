@@ -1,0 +1,133 @@
+import Foundation
+
+public struct Hit: Sendable, Hashable {
+    public let chunk: Int32
+    public let index: Int32
+    public let score: Int32
+    public let length: Int32
+}
+
+@inline(__always)
+func ranksBefore(_ a: Hit, _ b: Hit) -> Bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.length != b.length { return a.length < b.length }
+    if a.chunk != b.chunk { return a.chunk < b.chunk }
+    return a.index < b.index
+}
+
+public struct SearchResult: Sendable {
+    public let top: [Hit]
+    public let total: Int
+    public let scanned: Int
+    public let elapsed: Double
+    public let refined: Bool
+}
+
+/// Stateful search over a growing `FileIndex`. Not thread-safe: drive it from one serial queue.
+/// When the new query refines the previous one, only previous hits are re-scored and only
+/// chunks that arrived since the last search are scanned in full.
+public final class SearchSession {
+    public let scope: [UInt8]
+    private var lastQuery: FuzzyQuery?
+    private var lastIndexID: Int?
+    private var hitsPerChunk: [[Hit]] = []
+    public var limit: Int
+
+    /// - Parameter scope: relative path prefix (without trailing slash) inside the index; empty = whole index.
+    public init(scope: String = "", limit: Int = 500) {
+        self.scope = scope.isEmpty ? [] : Array(scope.precomposedStringWithCanonicalMapping.utf8) + [UInt8(ascii: "/")]
+        self.limit = limit
+    }
+
+    public func search(_ query: FuzzyQuery, in snapshot: FileIndex.Snapshot) -> SearchResult {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let chunks = snapshot.chunks
+        // Previous hits are chunk positions: only reusable against the same (append-only) index.
+        let refine = lastIndexID == snapshot.indexID && (lastQuery.map { query.refines($0) } ?? false)
+        if !refine { hitsPerChunk = [] }
+        let previous = hitsPerChunk
+        var next = [[Hit]](repeating: [], count: chunks.count)
+        let scope = self.scope
+        let scanned = Atomicish()
+
+        next.withUnsafeMutableBufferPointer { buffer in
+            let out = UnsafeSendableBuffer(base: buffer.baseAddress!)
+            DispatchQueue.concurrentPerform(iterations: chunks.count) { ci in
+                let chunk = chunks[ci]
+                let buffer = query.caseSensitive ? chunk.bytes : chunk.lower
+                var hits: [Hit] = []
+                chunk.bytes.withUnsafeBufferPointer { original in
+                buffer.withUnsafeBufferPointer { text in
+                    chunk.starts.withUnsafeBufferPointer { starts in
+                        func test(_ i: Int) {
+                            let s = Int(starts[i]), e = Int(starts[i + 1])
+                            var start = s
+                            if !scope.isEmpty {
+                                guard e - s > scope.count, hasPrefix(original, s, scope) else { return }
+                                start = s + scope.count
+                            }
+                            let base = max(0, Int(chunk.baseOffsets[i]) - (start - s))
+                            if let sc = FuzzyMatcher.score(query, text: text, start: start, end: e, baseOffset: base) {
+                                hits.append(Hit(chunk: Int32(ci), index: Int32(i), score: sc, length: Int32(e - start)))
+                            }
+                        }
+                        if refine && ci < previous.count {
+                            for h in previous[ci] { test(Int(h.index)) }
+                            scanned.add(previous[ci].count)
+                        } else {
+                            for i in 0..<chunk.count { test(i) }
+                            scanned.add(chunk.count)
+                        }
+                    }
+                }
+                }
+                out.base[ci] = hits
+            }
+        }
+        hitsPerChunk = next
+        lastQuery = query
+        lastIndexID = snapshot.indexID
+
+        let top = Self.topK(next, limit)
+        let total = next.reduce(0) { $0 + $1.count }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+        return SearchResult(top: top, total: total, scanned: scanned.value, elapsed: elapsed, refined: refine)
+    }
+
+    public func reset() {
+        lastQuery = nil
+        hitsPerChunk = []
+    }
+
+    static func topK(_ perChunk: [[Hit]], _ k: Int) -> [Hit] {
+        // Each chunk contributes at most k candidates; chunks are small, so local sorts are cheap.
+        var candidates: [Hit] = []
+        for hits in perChunk {
+            if hits.count <= k {
+                candidates.append(contentsOf: hits)
+            } else {
+                candidates.append(contentsOf: hits.sorted(by: ranksBefore).prefix(k))
+            }
+        }
+        candidates.sort(by: ranksBefore)
+        return Array(candidates.prefix(k))
+    }
+}
+
+@inline(__always)
+func hasPrefix(_ text: UnsafeBufferPointer<UInt8>, _ at: Int, _ prefix: [UInt8]) -> Bool {
+    for k in 0..<prefix.count where text[at + k] != prefix[k] { return false }
+    return true
+}
+
+private final class Atomicish: @unchecked Sendable {
+    private let lock = NSLock()
+    private var v = 0
+    func add(_ n: Int) { lock.lock(); v += n; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return v }
+}
+
+/// Each concurrentPerform iteration writes a distinct slot, so sharing the base pointer is race-free.
+private struct UnsafeSendableBuffer<T>: @unchecked Sendable {
+    let base: UnsafeMutablePointer<T>
+}

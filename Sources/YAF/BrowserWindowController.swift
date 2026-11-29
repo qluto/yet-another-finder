@@ -1,0 +1,741 @@
+import AppKit
+import Quartz
+import Synchronization
+import UniformTypeIdentifiers
+import YAFCore
+
+struct Row: Sendable {
+    let item: FileItem
+    /// Name in folder mode, path relative to the browsed folder in search mode.
+    let display: String
+    /// UTF-8 byte ranges of `display` to highlight.
+    let highlights: [Range<Int>]
+}
+
+/// Search state touched only on `searchQueue`.
+final class SearchBox: @unchecked Sendable {
+    let latest = Atomic(0)
+    private var session: SearchSession?
+    private var key = ""
+
+    func session(root: String, scope: String) -> SearchSession {
+        let k = root + "\u{0}" + scope
+        if let s = session, k == key { return s }
+        let s = SearchSession(scope: scope, limit: 1000)
+        session = s
+        key = k
+        return s
+    }
+}
+
+@MainActor
+final class BrowserWindowController: NSWindowController, NSWindowDelegate {
+    enum Mode { case normal, search }
+
+    private(set) var currentPath: String
+    private var includeHidden = false
+    private var mode = Mode.normal
+    private var items: [FileItem] = []
+    private var rows: [Row] = []
+    private var keymap = KeyMap()
+    private var backStack: [String] = []
+    private var forwardStack: [String] = []
+    private var selectionMemory: [String: String] = [:]
+    private var dirSizes: [String: Int64] = [:]
+    private var dirSizesComplete = false
+    private var scope = ""
+    private var showFolderViz = false
+    /// Per-folder manual choice made with `v`; absent = decide from contents.
+    private var vizModeOverride: [String: Bool] = [:] // path → prefers tiles
+
+    private let indexer = IndexManager()
+    private let searchQueue = DispatchQueue(label: "yaf.search", qos: .userInteractive)
+    private let searchBox = SearchBox()
+    private var query = FuzzyQuery("")
+    private var searchInfo = ""
+    private let statsQueue = DispatchQueue(label: "yaf.stats", qos: .userInitiated)
+    private var statsGen = 0
+    private var lastStatsAt: [String: (Int, Date)] = [:]
+    private var previewWork: DispatchWorkItem?
+
+    // Views
+    let table = KeyTableView()
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let indexLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let slashLabel = NSTextField(labelWithString: "/")
+    let searchField = NSTextField()
+    let preview = PreviewPane() // internal for SelfTest
+    private(set) var split: NSSplitView!
+    private var previewWidth: NSLayoutConstraint!
+    static let previewWidthKey = "YAFPreviewWidth"
+    static let minListWidth: CGFloat = 360
+    static let minPreviewWidth: CGFloat = 320
+
+    /// Sets the preview width as if the user dragged the divider (also used by tests).
+    func setPreviewWidth(_ w: CGFloat) {
+        previewWidth.constant = max(Self.minPreviewWidth, w)
+        UserDefaults.standard.set(Double(previewWidth.constant), forKey: Self.previewWidthKey)
+    }
+
+    init(path: String) {
+        currentPath = path
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = "YAF"
+        window.minSize = NSSize(width: 700, height: 400)
+        super.init(window: window)
+        window.delegate = self
+        buildUI()
+        window.setFrameAutosaveName("YAFBrowser")
+        if !window.setFrameUsingName("YAFBrowser") { window.center() }
+        indexer.onProgress = { [weak self] in self?.indexProgressed() }
+        navigate(to: path, select: nil, record: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // MARK: - UI
+
+    private func buildUI() {
+        guard let content = window?.contentView else { return }
+
+        pathLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        pathLabel.lineBreakMode = .byTruncatingHead
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        indexLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        indexLabel.textColor = .secondaryLabelColor
+        indexLabel.alignment = .right
+
+        let header = NSStackView(views: [pathLabel, indexLabel])
+        header.orientation = .horizontal
+        header.edgeInsets = NSEdgeInsets(top: 0, left: 80, bottom: 0, right: 14)
+
+        // Table
+        table.headerView = NSTableHeaderView()
+        table.style = .fullWidth
+        table.rowHeight = 24
+        table.intercellSpacing = NSSize(width: 6, height: 0)
+        table.usesAlternatingRowBackgroundColors = false
+        table.allowsMultipleSelection = false
+        table.allowsTypeSelect = false
+        table.focusRingType = .none
+        table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        for (id, title, width) in [("name", "名前", 300.0), ("size", "サイズ", 84.0), ("date", "変更日", 112.0)] {
+            let col = NSTableColumn(identifier: .init(id))
+            col.title = title
+            col.width = width
+            if id == "name" { col.resizingMask = [.autoresizingMask, .userResizingMask]; col.minWidth = 160 } else { col.resizingMask = .userResizingMask }
+            if id != "name" { col.headerCell.alignment = .right }
+            if id == "size" {
+                col.title = "サイズ*"
+                col.headerToolTip = "フォルダのサイズは索引対象のみの合計です（隠しファイル・node_modules/.git 等・パッケージ内部は含みません）"
+            }
+            table.addTableColumn(col)
+        }
+        table.dataSource = self
+        table.delegate = self
+        table.doubleAction = #selector(doubleClicked)
+        table.target = self
+        table.keyHandler = { [weak self] e in self?.handleTableKey(e) ?? false }
+        table.copyHandler = { [weak self] in self?.perform(.copyPath) }
+        table.previewController = self
+
+        let scroll = NSScrollView()
+        table.autoresizingMask = [.width]
+        scroll.documentView = table
+        scroll.hasHorizontalScroller = false
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.autohidesScrollers = true
+        // Keep size/date pinned on the right: the name column absorbs width changes.
+        scroll.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.fitColumns() }
+        }
+
+        let split = NSSplitView()
+        self.split = split
+        split.isVertical = true
+        split.dividerStyle = .thin
+        split.addArrangedSubview(scroll)
+        split.addArrangedSubview(preview)
+        split.delegate = self
+        scroll.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.minListWidth).isActive = true
+        preview.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.minPreviewWidth).isActive = true
+        // The preview width is owned by us, not by whatever it displays: 760 beats any content
+        // compression/hugging (≤ 750), so labels, Quick Look or the photo grid can't move the divider.
+        // Divider drags update it (see constrainSplitPosition); window resizes go to the list.
+        let saved = UserDefaults.standard.double(forKey: Self.previewWidthKey)
+        previewWidth = preview.widthAnchor.constraint(equalToConstant: saved > 0 ? saved : 520)
+        previewWidth.priority = NSLayoutConstraint.Priority(760)
+        previewWidth.isActive = true
+
+        // Bottom bar
+        slashLabel.font = .monospacedSystemFont(ofSize: 14, weight: .bold)
+        slashLabel.textColor = .controlAccentColor
+        searchField.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        searchField.placeholderString = "このフォルダ以下を検索（スペース区切りで AND、大文字を含むと大小区別）"
+        searchField.isBordered = false
+        searchField.drawsBackground = false
+        searchField.focusRingType = .none
+        searchField.delegate = self
+        searchField.cell?.usesSingleLineMode = true
+        statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .right
+        statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let bottom = NSStackView(views: [slashLabel, searchField, statusLabel])
+        bottom.orientation = .horizontal
+        bottom.spacing = 6
+        bottom.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+        let bottomBox = NSVisualEffectView()
+        bottomBox.material = .titlebar
+        bottomBox.addSubview(bottom)
+        bottom.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            bottom.topAnchor.constraint(equalTo: bottomBox.topAnchor),
+            bottom.bottomAnchor.constraint(equalTo: bottomBox.bottomAnchor),
+            bottom.leadingAnchor.constraint(equalTo: bottomBox.leadingAnchor),
+            bottom.trailingAnchor.constraint(equalTo: bottomBox.trailingAnchor),
+        ])
+
+        for v in [header, split, bottomBox] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: content.topAnchor),
+            header.heightAnchor.constraint(equalToConstant: 32),
+            header.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            split.topAnchor.constraint(equalTo: header.bottomAnchor),
+            split.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            split.bottomAnchor.constraint(equalTo: bottomBox.topAnchor),
+            bottomBox.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            bottomBox.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            bottomBox.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            bottomBox.heightAnchor.constraint(equalToConstant: 34),
+        ])
+        if ProcessInfo.processInfo.environment["YAF_DEBUG_WIDTH"] != nil {
+            // Debug aid: log every preview-pane width change with what it was showing.
+            preview.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: preview, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let sel = self.selectedRow?.item.name ?? "-"
+                    let content = String(String(describing: self.preview.content).suffix(60))
+                    FileHandle.standardError.write(Data("[width] pane=\(Int(self.preview.frame.width)) list=\(Int(split.subviews[0].frame.width)) window=\(Int(self.window?.frame.width ?? 0)) sel=\(sel) content=\(content)\n".utf8))
+                }
+            }
+        }
+        setSearchBarActive(false)
+    }
+
+    private func fitColumns() {
+        guard let clip = table.enclosingScrollView?.contentView, let name = table.tableColumns.first,
+              table.numberOfColumns > 0 else { return }
+        // Shrink/grow the name column by however much the last column overshoots the visible width.
+        let overshoot = table.rect(ofColumn: table.numberOfColumns - 1).maxX - clip.bounds.width
+        let w = max(160, name.width - overshoot - 2)
+        if abs(name.width - w) > 0.5 { name.width = w }
+    }
+
+    private func setSearchBarActive(_ active: Bool) {
+        searchField.isEditable = active
+        searchField.isSelectable = active
+        slashLabel.textColor = active ? .controlAccentColor : .tertiaryLabelColor
+        if !active {
+            searchField.stringValue = ""
+            searchField.placeholderString = "で検索 · j/k 移動 · l/⏎ 開く · h 上へ · space Quick Look · tab フォルダ可視化 · v タイル⇄ツリーマップ · . 隠しファイル"
+        } else {
+            searchField.placeholderString = "このフォルダ以下を検索（スペース区切りで AND、大文字を含むと大小区別）"
+        }
+    }
+
+    // MARK: - Navigation
+
+    var selectedName: String? { selectedRow?.item.name }
+
+    private var selectedRow: Row? {
+        let r = table.selectedRow
+        return r >= 0 && r < rows.count ? rows[r] : nil
+    }
+
+    func navigate(to path: String, select name: String?, record: Bool = true) {
+        if let sel = selectedRow, mode == .normal { selectionMemory[currentPath] = sel.item.name }
+        if record && path != currentPath {
+            backStack.append(currentPath)
+            forwardStack.removeAll()
+        }
+        currentPath = path
+        if mode == .search { endSearch(restore: false) }
+        showFolderViz = false
+        let (list, err) = DirectoryListing.list(path, includeHidden: includeHidden)
+        items = list
+        rows = list.map { Row(item: $0, display: $0.name, highlights: []) }
+        dirSizes = [:]
+        dirSizesComplete = false
+        scope = indexer.ensure(for: path, includeHidden: includeHidden)
+        table.reloadData()
+        let target = name ?? selectionMemory[path]
+        let idx = target.flatMap { t in rows.firstIndex { $0.item.name == t } } ?? 0
+        select(row: rows.isEmpty ? -1 : idx)
+        pathLabel.stringValue = (path as NSString).abbreviatingWithTildeInPath
+        window?.title = (path as NSString).lastPathComponent
+        if err != 0 {
+            let hint = (err == EPERM || err == EACCES) ? "（システム設定 › プライバシーとセキュリティ › フルディスクアクセス で許可が必要な場合があります）" : ""
+            statusLabel.stringValue = "読み取れません: \(String(cString: strerror(err)))"
+            preview.show(.message("このフォルダを読み取れません。\(hint)"))
+        } else {
+            statusLabel.stringValue = "\(Fmt.count(items.count)) 項目"
+        }
+        updateIndexLabel()
+        refreshDirSizes(force: true)
+    }
+
+    private func select(row: Int) {
+        guard row >= 0, row < rows.count else {
+            table.deselectAll(nil)
+            updatePreview()
+            return
+        }
+        table.selectRowIndexes([row], byExtendingSelection: false)
+        table.scrollRowToVisible(row)
+    }
+
+    private func parentPath(of path: String) -> String? {
+        guard path != "/" else { return nil }
+        let p = (path as NSString).deletingLastPathComponent
+        return p.isEmpty ? "/" : p
+    }
+
+    // MARK: - Actions
+
+    func perform(_ action: BrowserAction) {
+        switch action {
+        case .none: break
+        case .move(let d): select(row: clamp(table.selectedRow + d))
+        case .top: select(row: 0)
+        case .bottom: select(row: rows.count - 1)
+        case .page(let dir):
+            let visible = max(1, Int(table.enclosingScrollView!.contentView.bounds.height / table.rowHeight) / 2)
+            select(row: clamp(table.selectedRow + dir * visible))
+        case .activate: activateSelection(openFiles: true)
+        case .parent:
+            if mode == .search { endSearch(restore: true); return }
+            if let p = parentPath(of: currentPath) {
+                navigate(to: p, select: (currentPath as NSString).lastPathComponent)
+            }
+        case .openExternally:
+            if let r = selectedRow { NSWorkspace.shared.open(r.item.url) }
+        case .quickLook: toggleQuickLook()
+        case .beginSearch: beginSearch()
+        case .toggleHidden:
+            includeHidden.toggle()
+            let sel = selectedRow?.item.name
+            navigate(to: currentPath, select: sel, record: false)
+            statusLabel.stringValue = includeHidden ? "隠しファイルを表示" : "隠しファイルを非表示"
+        case .copyPath:
+            if let r = selectedRow {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(r.item.path, forType: .string)
+                statusLabel.stringValue = "パスをコピー: \((r.item.path as NSString).abbreviatingWithTildeInPath)"
+            }
+        case .goHome: navigate(to: NSHomeDirectory(), select: nil)
+        case .back:
+            if let p = backStack.popLast() { forwardStack.append(currentPath); navigate(to: p, select: nil, record: false) }
+        case .forward:
+            if let p = forwardStack.popLast() { backStack.append(currentPath); navigate(to: p, select: nil, record: false) }
+        case .revealInFinder:
+            if let r = selectedRow { NSWorkspace.shared.activateFileViewerSelecting([r.item.url]) }
+        case .nextVisualization:
+            showFolderViz.toggle()
+            updatePreview()
+        case .toggleVizMode:
+            guard let target = vizTarget() else { return }
+            if case .tiles(let p) = preview.content, p == target.path {
+                vizModeOverride[target.path] = false
+            } else {
+                vizModeOverride[target.path] = true
+            }
+            applyPreview()
+        }
+    }
+
+    private func clamp(_ r: Int) -> Int { rows.isEmpty ? -1 : min(max(r, 0), rows.count - 1) }
+
+    private func activateSelection(openFiles: Bool) {
+        guard let r = selectedRow else { return }
+        let it = r.item
+        if it.isDirectory && !it.isPackage {
+            navigate(to: it.path, select: nil)
+        } else if it.isSymlink, let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: it.path) {
+            let resolved = dest.hasPrefix("/") ? dest : ((it.path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(dest)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue {
+                navigate(to: (resolved as NSString).standardizingPath, select: nil)
+            } else if openFiles {
+                NSWorkspace.shared.open(it.url)
+            }
+        } else if mode == .search {
+            // Jump to the file in its folder so the surroundings are visible.
+            navigate(to: (it.path as NSString).deletingLastPathComponent, select: it.name)
+        } else if openFiles {
+            NSWorkspace.shared.open(it.url)
+        }
+    }
+
+    @objc private func doubleClicked() { activateSelection(openFiles: true) }
+
+    private func handleTableKey(_ e: NSEvent) -> Bool {
+        guard let key = KeyTranslation.keyPress(e) else { return false }
+        if key.special == .escape {
+            if mode == .search { endSearch(restore: true); return true }
+            if showFolderViz { showFolderViz = false; updatePreview(); return true }
+        }
+        let action = keymap.handle(key)
+        if action == .none && !keymap.hasPendingInput && key.special == nil
+            && key.modifiers.isDisjoint(with: [.command, .control]) {
+            return key.character != nil // swallow unmapped letters instead of beeping
+        }
+        perform(action)
+        return true
+    }
+
+    // MARK: - Search
+
+    private func beginSearch() {
+        if mode == .search {
+            window?.makeFirstResponder(searchField)
+            return
+        }
+        mode = .search
+        setSearchBarActive(true)
+        window?.makeFirstResponder(searchField)
+        query = FuzzyQuery("")
+        searchInfo = ""
+        updateStatusForSearch(total: nil, elapsed: nil)
+    }
+
+    private func endSearch(restore: Bool) {
+        guard mode == .search else { return }
+        mode = .normal
+        searchBox.latest.add(1, ordering: .relaxed)
+        let selected = selectedRow?.item
+        setSearchBarActive(false)
+        window?.makeFirstResponder(table)
+        guard restore else { return }
+        rows = items.map { Row(item: $0, display: $0.name, highlights: []) }
+        table.reloadData()
+        // Keep the selection if the chosen hit lives directly in this folder.
+        let idx = selected.flatMap { s in rows.firstIndex { $0.item.path == s.path } } ?? selectionMemory[currentPath].flatMap { n in rows.firstIndex { $0.item.name == n } } ?? 0
+        select(row: rows.isEmpty ? -1 : idx)
+        statusLabel.stringValue = "\(Fmt.count(items.count)) 項目"
+    }
+
+    private func queryChanged(_ text: String) {
+        query = FuzzyQuery(text)
+        runSearch()
+    }
+
+    private func runSearch() {
+        guard mode == .search else { return }
+        if query.isEmpty {
+            searchBox.latest.add(1, ordering: .relaxed)
+            rows = items.map { Row(item: $0, display: $0.name, highlights: []) }
+            table.reloadData()
+            select(row: rows.isEmpty ? -1 : 0)
+            updateStatusForSearch(total: nil, elapsed: nil)
+            return
+        }
+        guard let index = indexer.index else { return }
+        let gen = searchBox.latest.add(1, ordering: .relaxed).newValue
+        let q = query, scope = self.scope, box = searchBox
+        let root = index.root
+        let rootPrefix = root == "/" ? "/" : root + "/"
+        let scopeDrop = scope.isEmpty ? 0 : scope.utf8.count + 1
+        searchQueue.async { [weak self] in
+            // Coalesce: drop requests superseded while we waited in the queue.
+            guard box.latest.load(ordering: .relaxed) == gen else { return }
+            let snap = index.snapshot()
+            let res = box.session(root: root, scope: scope).search(q, in: snap)
+            let rows: [Row] = res.top.map { hit in
+                let chunk = snap.chunks[Int(hit.chunk)]
+                let i = Int(hit.index)
+                let rel = chunk.path(i)
+                let f = chunk.flags[i]
+                let display = String(decoding: rel.utf8.dropFirst(scopeDrop), as: UTF8.self)
+                let name = (rel as NSString).lastPathComponent
+                let item = FileItem(name: name, path: rootPrefix + rel, isDirectory: f.contains(.directory),
+                                    isPackage: f.contains(.package), isSymlink: f.contains(.symlink),
+                                    isHidden: f.contains(.hidden), isDataless: f.contains(.dataless),
+                                    size: chunk.sizes[i], mtime: chunk.mtimes[i])
+                return Row(item: item, display: display, highlights: FuzzyMatcher.matchedRanges(q, in: display))
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, box.latest.load(ordering: .relaxed) == gen, self.mode == .search else { return }
+                    let previous = self.selectedRow?.item.path
+                    self.rows = rows
+                    self.table.reloadData()
+                    let keep = previous.flatMap { p in rows.firstIndex { $0.item.path == p } }
+                    // Stay on the user's pick while results stream in; otherwise take the best hit.
+                    self.select(row: rows.isEmpty ? -1 : (res.refined || !snap.complete ? (keep ?? 0) : 0))
+                    self.updateStatusForSearch(total: res.total, elapsed: res.elapsed, indexed: snap.entryCount, complete: snap.complete)
+                }
+            }
+        }
+    }
+
+    private func updateStatusForSearch(total: Int?, elapsed: Double?, indexed: Int = 0, complete: Bool = true) {
+        guard let total, let elapsed else {
+            statusLabel.stringValue = "⏎ 移動 · ⌘⏎ 開く · ↑↓/⌃n⌃p 選択 · tab リストへ · esc 終了"
+            return
+        }
+        let ms = String(format: "%.1fms", elapsed * 1000)
+        statusLabel.stringValue = "\(Fmt.count(total)) 件ヒット · \(ms)" + (complete ? "" : " · 索引中 \(Fmt.count(indexed))")
+    }
+
+    // MARK: - Index progress, folder sizes, visualization
+
+    private func indexProgressed() {
+        updateIndexLabel()
+        if mode == .search && !query.isEmpty { runSearch() }
+        refreshDirSizes(force: false)
+        if case .directory = preview.content { refreshViz(force: false) }
+    }
+
+    private func updateIndexLabel() {
+        guard let idx = indexer.index else { indexLabel.stringValue = ""; return }
+        let s = idx.snapshot()
+        let rootName = (idx.root as NSString).abbreviatingWithTildeInPath
+        indexLabel.stringValue = s.complete
+            ? "索引 \(Fmt.count(s.entryCount)) 件 · \(String(format: "%.2fs", s.elapsed)) · \(rootName)"
+            : "索引中… \(Fmt.count(s.entryCount)) 件"
+    }
+
+    /// Throttled: at most every 0.5 s while the walk is running, and once when it finishes.
+    private func shouldRecompute(_ key: String, _ snap: FileIndex.Snapshot, force: Bool) -> Bool {
+        if force { lastStatsAt[key] = (snap.entryCount, Date()); return true }
+        if let (n, t) = lastStatsAt[key] {
+            if n == snap.entryCount { return false }
+            if !snap.complete && Date().timeIntervalSince(t) < 0.5 { return false }
+        }
+        lastStatsAt[key] = (snap.entryCount, Date())
+        return true
+    }
+
+    private func refreshDirSizes(force: Bool) {
+        guard let index = indexer.index else { return }
+        let snap = index.snapshot()
+        guard shouldRecompute("sizes:" + currentPath, snap, force: force) else { return }
+        let scope = self.scope, path = currentPath
+        statsQueue.async { [weak self] in
+            let stats = DirectoryStats.compute(snapshot: snap, scope: scope, recentLimit: 0)
+            var sizes: [String: Int64] = [:]
+            for c in stats.children { sizes[c.name] = c.bytes }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.currentPath == path else { return }
+                    self.dirSizes = sizes
+                    self.dirSizesComplete = snap.complete
+                    let col = self.table.column(withIdentifier: .init("size"))
+                    if col >= 0 { self.table.reloadData(forRowIndexes: IndexSet(0..<self.rows.count), columnIndexes: [col]) }
+                }
+            }
+        }
+    }
+
+    private func vizTarget() -> (path: String, title: String)? {
+        if showFolderViz { return (currentPath, (currentPath as NSString).abbreviatingWithTildeInPath) }
+        guard let r = selectedRow, r.item.isDirectory, !r.item.isPackage else { return nil }
+        return (r.item.path, (r.item.path as NSString).abbreviatingWithTildeInPath)
+    }
+
+    private func refreshViz(force: Bool) {
+        guard let target = vizTarget(), let index = indexer.index,
+              let scope = IndexManager.scope(of: target.path, under: index.root) else { return }
+        let snap = index.snapshot()
+        guard shouldRecompute("viz:" + target.path, snap, force: force) else { return }
+        statsGen += 1
+        let gen = statsGen
+        let model = preview.vizModel
+        if force {
+            model.title = target.title
+            model.stats = nil
+        }
+        statsQueue.async { [weak self] in
+            let stats = DirectoryStats.compute(snapshot: snap, scope: scope)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.statsGen == gen else { return }
+                    model.title = target.title
+                    model.stats = stats
+                    model.indexedEntries = snap.entryCount
+                }
+            }
+        }
+    }
+
+    func updatePreview() {
+        previewWork?.cancel()
+        // Debounce so holding j doesn't spin up a Quick Look render per row.
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.applyPreview() }
+        }
+        previewWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
+        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
+            QLPreviewPanel.shared().reloadData()
+        }
+    }
+
+    private func applyPreview() {
+        if let target = vizTarget() {
+            let listing = target.path == currentPath ? items : DirectoryListing.list(target.path, includeHidden: includeHidden).items
+            if vizModeOverride[target.path] ?? FolderPresentation.prefersTiles(listing) {
+                preview.tileGrid.show(items: listing.filter(\.isVisualMedia), title: target.title)
+                preview.show(.tiles(target.path))
+                // Browsing the shown folder itself: keep the grid on the list cursor.
+                preview.tileGrid.highlight(path: target.path == currentPath ? selectedRow?.item.path : nil)
+            } else {
+                preview.show(.directory)
+                refreshViz(force: true)
+            }
+            return
+        }
+        guard let r = selectedRow else { preview.show(.none); return }
+        if r.item.isDataless {
+            // Reading would trigger a cloud download; show metadata only.
+            preview.show(.message("☁️ \(r.item.name)\nクラウド上のみ（\(Fmt.bytes(r.item.size))）\nプレビューはダウンロードを避けるため表示しません"))
+        } else {
+            preview.show(.file(r.item.url))
+        }
+        if window?.firstResponder !== table && window?.firstResponder !== searchField.currentEditor() {
+            window?.makeFirstResponder(mode == .search ? searchField : table)
+        }
+    }
+
+    // MARK: - Quick Look panel
+
+    private func toggleQuickLook() {
+        let panel = QLPreviewPanel.shared()!
+        if QLPreviewPanel.sharedPreviewPanelExists() && panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    var quickLookURL: URL? { selectedRow?.item.url }
+
+    func windowWillClose(_ notification: Notification) {
+        searchBox.latest.add(1, ordering: .relaxed)
+    }
+}
+
+// MARK: - Table
+
+extension BrowserWindowController: NSTableViewDataSource, NSTableViewDelegate {
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        updatePreview()
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let col = tableColumn, row < rows.count else { return nil }
+        let r = rows[row]
+        switch col.identifier.rawValue {
+        case "name":
+            let cell = tableView.makeView(withIdentifier: .init("nameCell"), owner: nil) as? NameCell ?? NameCell()
+            cell.configure(r, searching: mode == .search)
+            return cell
+        case "size":
+            let cell = TextCell.make(tableView, id: "sizeCell", alignment: .right)
+            if r.item.isDirectory && !r.item.isPackage {
+                if mode == .normal, let b = dirSizes[r.item.name] {
+                    cell.set(Fmt.bytes(b), color: dirSizesComplete ? .secondaryLabelColor : .tertiaryLabelColor)
+                } else {
+                    cell.set(mode == .normal && !dirSizesComplete ? "…" : "—", color: .tertiaryLabelColor)
+                }
+            } else {
+                cell.set(Fmt.bytes(r.item.size), color: .secondaryLabelColor)
+            }
+            return cell
+        default:
+            let cell = TextCell.make(tableView, id: "dateCell", alignment: .right)
+            cell.set(DateFmt.short(r.item.mtime), color: .secondaryLabelColor)
+            return cell
+        }
+    }
+}
+
+// MARK: - Search field
+
+extension BrowserWindowController: NSTextFieldDelegate {
+    func controlTextDidChange(_ obj: Notification) {
+        // Don't filter on half-composed IME text (e.g. romaji before kana conversion).
+        if let editor = searchField.currentEditor() as? NSTextView, editor.hasMarkedText() { return }
+        queryChanged(searchField.stringValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        switch sel {
+        case #selector(NSResponder.moveDown(_:)): perform(.move(1)); return true
+        case #selector(NSResponder.moveUp(_:)): perform(.move(-1)); return true
+        case #selector(NSResponder.scrollPageDown(_:)), #selector(NSResponder.pageDown(_:)): perform(.page(1)); return true
+        case #selector(NSResponder.scrollPageUp(_:)), #selector(NSResponder.pageUp(_:)): perform(.page(-1)); return true
+        case #selector(NSResponder.insertNewline(_:)):
+            if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
+                perform(.openExternally)
+            } else {
+                activateSelection(openFiles: false)
+            }
+            return true
+        case #selector(NSResponder.cancelOperation(_:)): endSearch(restore: true); return true
+        case #selector(NSResponder.insertTab(_:)):
+            window?.makeFirstResponder(table) // keep results, drive them with j/k
+            return true
+        default: return false
+        }
+    }
+}
+
+// MARK: - Split view
+
+extension BrowserWindowController: NSSplitViewDelegate {
+    /// Called while the user drags the divider: move our width constraint along with it.
+    func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        let maxPos = splitView.bounds.width - splitView.dividerThickness - Self.minPreviewWidth
+        let pos = min(max(proposedPosition, Self.minListWidth), maxPos)
+        setPreviewWidth(splitView.bounds.width - splitView.dividerThickness - pos)
+        return pos
+    }
+}
+
+// MARK: - Tile zoom (View menu: ⌘+ / ⌘- / ⌘0)
+
+extension BrowserWindowController: NSMenuItemValidation {
+    private var tilesShown: Bool {
+        if case .tiles = preview.content { return true }
+        return false
+    }
+
+    @objc func zoomTilesIn(_ sender: Any?) { if tilesShown { preview.tileGrid.zoom(by: 1) } }
+    @objc func zoomTilesOut(_ sender: Any?) { if tilesShown { preview.tileGrid.zoom(by: -1) } }
+    @objc func zoomTilesReset(_ sender: Any?) { if tilesShown { preview.tileGrid.zoom(by: 0) } }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(zoomTilesIn(_:)), #selector(zoomTilesOut(_:)), #selector(zoomTilesReset(_:)): return tilesShown
+        default: return true
+        }
+    }
+}

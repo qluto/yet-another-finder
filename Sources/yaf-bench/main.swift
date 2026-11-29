@@ -1,0 +1,119 @@
+import Foundation
+import YAFCore
+
+// Usage: yaf-bench <dir> [--hidden] [--queries a,b,c]
+//        yaf-bench --thumbs <workdir>
+if let i = CommandLine.arguments.firstIndex(of: "--find-tile-folders") {
+    // Lists folders under <dir> that YAF would show as photo tiles (read-only).
+    let root = (CommandLine.arguments[i + 1] as NSString).expandingTildeInPath
+    let index = FileIndex(root: root)
+    ParallelWalker.walk(index: index)
+    var dirs: [String] = []
+    for c in index.snapshot().chunks { for j in 0..<c.count where c.flags[j].contains(.directory) && !c.flags[j].contains(.package) { dirs.append(root + "/" + c.path(j)) } }
+    var found = 0
+    for d in dirs.sorted() {
+        let items = DirectoryListing.list(d, includeHidden: false).items
+        if FolderPresentation.prefersTiles(items) {
+            print(items.filter(\.isVisualMedia).count, d)
+            found += 1
+            if found >= 40 { break }
+        }
+    }
+    exit(0)
+}
+if let i = CommandLine.arguments.firstIndex(of: "--thumbs") {
+    ThumbBench.run(workdir: CommandLine.arguments[i + 1])
+    exit(0)
+}
+var args = CommandLine.arguments.dropFirst()
+guard let rootArg = args.first else {
+    print("usage: yaf-bench <dir> [--hidden] [--queries q1,q2]")
+    exit(2)
+}
+args = args.dropFirst()
+let root = (rootArg as NSString).expandingTildeInPath
+let hidden = args.contains("--hidden")
+var queries = ["s", "sw", "swi", "swift", "readme", "main.swift", "pkgjson", "src comp"]
+if let i = args.firstIndex(of: "--queries"), args.index(after: i) < args.endIndex {
+    queries = args[args.index(after: i)].split(separator: ",").map(String.init)
+}
+
+func fts(_ root: String, hidden: Bool) -> Int {
+    var count = 0
+    let pruned: Set<String> = WalkOptions().prunedNames
+    root.withCString { cpath in
+        var paths: [UnsafeMutablePointer<CChar>?] = [strdup(cpath), nil]
+        defer { free(paths[0]) }
+        guard let stream = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return }
+        defer { fts_close(stream) }
+        while let ent = fts_read(stream) {
+            let info = Int32(ent.pointee.fts_info)
+            if info == FTS_DP { continue }
+            if ent.pointee.fts_level == 0 { continue }
+            let namePtr = UnsafeRawPointer(ent) + MemoryLayout<FTSENT>.offset(of: \FTSENT.fts_name)!
+            let name = String(decoding: UnsafeRawBufferPointer(start: namePtr, count: Int(ent.pointee.fts_namelen)), as: UTF8.self)
+            if !hidden && name.hasPrefix(".") {
+                if info == FTS_D { fts_set(stream, ent, FTS_SKIP) }
+                continue
+            }
+            count += 1
+            if info == FTS_D && pruned.contains(name) { fts_set(stream, ent, FTS_SKIP) }
+        }
+    }
+    return count
+}
+
+func time<T>(_ label: String, _ body: () -> T) -> (T, Double) {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let r = body()
+    let dt = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+    return (r, dt)
+}
+
+print("root: \(root)  hidden: \(hidden)  cores: \(ProcessInfo.processInfo.activeProcessorCount)")
+print("--- walk (warm cache after first run; each run twice, best shown) ---")
+
+func bestOf2<T>(_ body: () -> T) -> (T, Double) {
+    let a = time("", body), b = time("", body)
+    return a.1 < b.1 ? a : b
+}
+
+let (ftsCount, ftsT) = bestOf2 { fts(root, hidden: hidden) }
+print(String(format: "fts (1 thread, lstat)          %8d entries  %7.3fs  %9.0f/s", ftsCount, ftsT, Double(ftsCount) / ftsT))
+
+for (name, lister, threads) in [("getattrlistbulk ×1 thread", AnyLister(BulkLister()), 1),
+                                 ("readdir+fstatat ×N threads", AnyLister(ReaddirLister()), 0),
+                                 ("getattrlistbulk ×N threads", AnyLister(BulkLister()), 0)] {
+    var opts = WalkOptions(includeHidden: hidden)
+    if threads > 0 { opts.threads = threads }
+    let (n, t) = bestOf2 { ParallelWalker.walk(index: FileIndex(root: root), options: opts, lister: lister) }
+    print(String(format: "%-30@ %8d entries  %7.3fs  %9.0f/s", name as NSString, n, t, Double(n) / t))
+}
+
+print("--- search (index built with getattrlistbulk ×N) ---")
+let index = FileIndex(root: root)
+ParallelWalker.walk(index: index, options: WalkOptions(includeHidden: hidden))
+let snap = index.snapshot()
+let bytes = snap.chunks.reduce(0) { $0 + $1.bytes.count * 2 + $1.count * 27 }
+print(String(format: "index: %d entries, %d chunks, ~%.1f MB", snap.entryCount, snap.chunks.count, Double(bytes) / 1e6))
+
+let session = SearchSession(limit: 500)
+for q in queries {
+    let fresh = SearchSession(limit: 500)
+    let (r, _) = bestOf2 { () -> SearchResult in fresh.reset(); return fresh.search(FuzzyQuery(q), in: snap) }
+    let inc = session.search(FuzzyQuery(q), in: snap)
+    let topPath = r.top.first.map { snap.chunks[Int($0.chunk)].path(Int($0.index)) } ?? "-"
+    print(String(format: "%-14@ full %6.2fms  incremental %6.2fms (scanned %8d)  hits %8d  top: %@",
+                 "\"\(q)\"" as NSString, r.elapsed * 1000, inc.elapsed * 1000, inc.scanned, r.total, topPath as NSString))
+}
+
+let (stats, statT) = time("") { DirectoryStats.compute(snapshot: snap, scope: "") }
+print(String(format: "stats: %d files %d dirs %.1f GB in %.1fms", stats.fileCount, stats.dirCount, Double(stats.totalBytes) / 1e9, statT * 1000))
+
+struct AnyLister: DirectoryLister {
+    let base: any DirectoryLister
+    init(_ b: any DirectoryLister) { base = b }
+    func forEachEntry(inDirectory path: String, _ body: (borrowing RawEntry) -> Void) -> Int32 {
+        base.forEachEntry(inDirectory: path, body)
+    }
+}

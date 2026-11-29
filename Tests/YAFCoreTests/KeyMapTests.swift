@@ -1,0 +1,29 @@
+import Testing
+@testable import YAFCore
+
+@Suite struct KeyMapTests {
+    func run(_ keys: [KeyPress]) -> [BrowserAction] {
+        var km = KeyMap()
+        return keys.map { km.handle($0) }
+    }
+
+    @Test func vimMotions() {
+        #expect(run([KeyPress("j"), KeyPress("k"), KeyPress("G")]) == [.move(1), .move(-1), .bottom])
+        #expect(run([KeyPress("g"), KeyPress("g")]) == [.none, .top])
+        #expect(run([KeyPress("g"), KeyPress("j")]) == [.none, .none])
+    }
+
+    @Test func countPrefix() {
+        #expect(run([KeyPress("1"), KeyPress("2"), KeyPress("j"), KeyPress("j")]) == [.none, .none, .move(12), .move(1)])
+        #expect(run([KeyPress("0")]) == [.none])
+    }
+
+    @Test func searchAndArrows() {
+        #expect(run([KeyPress("/")]) == [.beginSearch])
+        #expect(run([KeyPress(special: .up, .command)]) == [.parent])
+        #expect(run([KeyPress(special: .enter), KeyPress(special: .left)]) == [.activate, .parent])
+        #expect(run([KeyPress("d", .control), KeyPress("u", .control)]) == [.page(1), .page(-1)])
+        #expect(run([KeyPress(" ")]) == [.quickLook])
+        #expect(run([KeyPress("v")]) == [.toggleVizMode])
+    }
+}
