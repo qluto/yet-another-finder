@@ -783,6 +783,16 @@ enum SelfTest {
         report("measured recursively", store.measure?.files == 4, "\(store.measure?.files ?? -1) files, \(store.measure?.bytes ?? -1) bytes")
         c.renderShelf()
         snapshot(window, window.contentView!, outDir + "/shelf-bar.png")
+        report("grip shown on the plain shelf strip", !c.shelfBar.grip.isHidden && c.shelfBar.grip.frame.width > 0, "frame=\(c.shelfBar.grip.frame)")
+        // Dragging out fades every YAF window and lets the mouse through; the drag end restores them.
+        c.shelfBar.hideWindowsForDrag()
+        spin(0.25)
+        report("drag out hides the window", window.alphaValue == 0 && window.ignoresMouseEvents && c.shelfBar.hiddenForDrag.contains(window),
+               "alpha=\(window.alphaValue) ignores=\(window.ignoresMouseEvents)")
+        c.shelfBar.restoreWindowsAfterDrag()
+        spin(0.25)
+        report("drag end brings it back", window.alphaValue == 1 && !window.ignoresMouseEvents && c.shelfBar.hiddenForDrag.isEmpty,
+               "alpha=\(window.alphaValue) ignores=\(window.ignoresMouseEvents)")
         // A second window on dst shares the shelf and sees pasted files.
         let c2 = BrowserWindowController(path: root + "/dst", shelf: store)
         // p with conflicts: confirm first
@@ -794,6 +804,7 @@ enum SelfTest {
         report("confirmation shows conflicts + keys", c.shelfBar.detailText.contains(L.conflicts(2)) && c.shelfBar.hintText == L.confirmKeysConflict,
                c.shelfBar.detailText)
         snapshot(window, window.contentView!, outDir + "/shelf-confirm.png")
+        report("no grip while confirming", c.shelfBar.grip.isHidden, "")
         // esc cancels without touching anything
         _ = c.handlePasteKey(KeyPress(special: .escape))
         report("esc cancels", { if case .idle = c.pasteState { return true }; return false }() && ls("dst") == ["one.txt"], "\(ls("dst"))")

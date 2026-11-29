@@ -115,7 +115,9 @@ final class ShelfBar: NSView, NSDraggingSource {
         case drop
     }
 
-    var urls: [URL] = []
+    var urls: [URL] = [] { didSet { window?.invalidateCursorRects(for: self) } }
+    /// Grip dots on the left: says "this strip can be picked up".
+    let grip = GripView()
     private let icons = NSStackView()
     private let title = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
@@ -155,10 +157,11 @@ final class ShelfBar: NSView, NSDraggingSource {
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 1
-        let row = NSStackView(views: [icons, text, hints])
+        let row = NSStackView(views: [grip, icons, text, hints])
         row.orientation = .horizontal
         row.spacing = 12
-        row.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        row.setCustomSpacing(8, after: grip)
+        row.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
         row.translatesAutoresizingMaskIntoConstraints = false
         // Icons and text hug their content; the hint label takes the slack on the right.
         icons.setHuggingPriority(.defaultHigh, for: .horizontal)
@@ -196,6 +199,8 @@ final class ShelfBar: NSView, NSDraggingSource {
         if iconCache.count > 200 { iconCache = iconCache.filter { k, _ in shelf.contains(k) } }
         progress.isHidden = true
         detail.textColor = .secondaryLabelColor
+        // Only the plain shelf view invites a drag; prompts are about something else.
+        grip.isHidden = prompt != nil || urls.isEmpty
         switch prompt {
         case .confirm(let headline, let details, let keys)?:
             title.stringValue = headline
@@ -240,6 +245,29 @@ final class ShelfBar: NSView, NSDraggingSource {
         frame.contains(point) ? self : nil
     }
 
+    private var draggable: Bool { !urls.isEmpty && !grip.isHidden }
+    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
+
+    override func resetCursorRects() {
+        if draggable { addCursorRect(bounds, cursor: .openHand) }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    /// Hover: a faint pill behind the strip, so it reads as one object you can grab.
+    override func draw(_ dirtyRect: NSRect) {
+        guard hovering, draggable else { return }
+        let r = bounds.insetBy(dx: 4, dy: 4)
+        NSColor.labelColor.withAlphaComponent(0.07).setFill()
+        NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2).fill()
+    }
+
     override func mouseDragged(with event: NSEvent) {
         guard !urls.isEmpty else { return }
         let start = convert(event.locationInWindow, from: nil)
@@ -255,6 +283,59 @@ final class ShelfBar: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         context == .outsideApplication ? [.copy, .generic] : []
+    }
+
+    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        hideWindowsForDrag()
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        restoreWindowsAfterDrag()
+    }
+
+    // MARK: Get out of the way while dragging
+
+    /// YAF windows faded out during a drag, so the drop target behind them is in plain view.
+    private(set) var hiddenForDrag: [NSWindow] = []
+
+    /// Fades out every YAF browser window (this one included) and lets the mouse fall through
+    /// them. Alpha rather than `orderOut`: the source window stays alive for the session.
+    func hideWindowsForDrag() {
+        var targets = NSApp.windows.filter { $0.isVisible && $0.windowController is BrowserWindowController }
+        if let w = window, !targets.contains(w) { targets.append(w) }
+        hiddenForDrag = targets
+        for w in targets { w.ignoresMouseEvents = true }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            for w in targets { w.animator().alphaValue = 0 }
+        }
+    }
+
+    func restoreWindowsAfterDrag() {
+        let targets = hiddenForDrag
+        hiddenForDrag = []
+        hovering = false
+        for w in targets { w.ignoresMouseEvents = false }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            for w in targets { w.animator().alphaValue = 1 }
+        }
+    }
+}
+
+/// Six dots in two columns: the conventional "drag handle".
+final class GripView: NSView {
+    override var intrinsicContentSize: NSSize { NSSize(width: 8, height: 14) }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.tertiaryLabelColor.setFill()
+        let d: CGFloat = 2.5, gap: CGFloat = 3
+        let w = d * 2 + gap, h = d * 3 + gap * 2
+        let x0 = (bounds.width - w) / 2, y0 = (bounds.height - h) / 2
+        for col in 0..<2 {
+            for row in 0..<3 {
+                NSBezierPath(ovalIn: NSRect(x: x0 + CGFloat(col) * (d + gap), y: y0 + CGFloat(row) * (d + gap), width: d, height: d)).fill()
+            }
+        }
     }
 }
 
