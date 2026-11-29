@@ -25,6 +25,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleLocalizations</key><array><string>en</string><string>ja</string></array>
   <key>CFBundleURLTypes</key>
@@ -34,6 +36,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   </dict></array>
 </dict></plist>
 PLIST
+# App icon: Resources/AppIcon.icon (Icon Composer; layered SVGs → Liquid Glass) compiled by actool
+# into Assets.car (default/dark/tinted/clear renditions) plus an AppIcon.icns fallback.
+mkdir -p "$APP/Contents/Resources" build/actool
+xcrun actool Resources/AppIcon.icon --compile "$APP/Contents/Resources" --platform macosx --target-device mac \
+  --minimum-deployment-target 26.0 --app-icon AppIcon --output-partial-info-plist build/actool/partial.plist \
+  --errors --warnings --output-format human-readable-text >/dev/null
 # Command-line launcher, shipped inside the app so it always matches this build.
 mkdir -p "$APP/Contents/Resources"
 cp scripts/yaf "$APP/Contents/Resources/yaf"

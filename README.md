@@ -58,6 +58,13 @@ yaf -g ~/Pictures  # YAF を前面に出さずに開く
 - コマンドの実体は `YAF.app/Contents/Resources/yaf` にあり、`~/.local/bin/yaf` はそこへのシンボリックリンク。アプリを入れ替えるとコマンドも一緒に更新される（`YAF_APP` で別のアプリを指定できる）
 - `yaf://` は他のアプリやブラウザからも呼べるが、できるのは「フォルダを表示する」ことだけ（読み取り専用）
 
+## アイコン
+
+- デザインは Figma（ファイル「YAF App Icon」）で作成。採用案は「V3 statusline」：墨色の角丸の正方形の中に、オフホワイトのフォルダ。フォルダの下端に、vim のステータスライン（`-- NORMAL --`）を思わせる青い帯を入れている。16px でもシルエットが崩れないことを基準に選んだ
+- アイコンの元データは Icon Composer 形式の `Resources/AppIcon.icon`。フォルダ・ステータスライン・モード表示の 3 つの SVG レイヤーでできていて、macOS 26 の Liquid Glass（立体感とハイライト）が効く。背景色は `icon.json` の `fill` で指定し、角丸の正方形はシステムが描く
+- ダブルクリックすると Icon Composer で開いて編集できる。コマンドラインで確認するときは Icon Composer に同梱の `ictool` で書き出す（例：`ictool Resources/AppIcon.icon --export-image --output-file out.png --platform macOS --rendition Dark --width 512 --height 512 --scale 1`）。外観の種類は Default / Dark / TintedLight / TintedDark / ClearLight / ClearDark
+- `scripts/bundle.sh` が `actool` でコンパイルし、`Assets.car`（全外観）と、古い形式で使われる予備の `AppIcon.icns` を作ってアプリに入れる
+
 ## 署名
 
 - `scripts/bundle.sh` は、キーチェーンにある最初の「Developer ID Application」証明書で署名する（hardened runtime と secure timestamp 付き）。別の証明書を使うときは `YAF_SIGN_IDENTITY` で指定する。証明書が見つからなければアドホック署名にする
