@@ -41,6 +41,7 @@ public enum BrowserAction: Equatable, Sendable {
     case revealInFinder
     case nextVisualization
     case toggleVizMode      // treemap ⇄ photo tiles
+    case forceRender        // render a text preview that was suppressed for size
 }
 
 /// Normal-mode keyboard state machine (vim-like with macOS fallbacks).
@@ -128,6 +129,7 @@ public struct KeyMap: Sendable {
         case "R": return .revealInFinder
         case " ": return .quickLook
         case "v": return .toggleVizMode
+        case "r": return .forceRender
         default: return .none
         }
     }

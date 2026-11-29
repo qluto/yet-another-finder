@@ -16,6 +16,7 @@ final class PreviewPane: NSView {
         case file(URL)
         case directory
         case tiles(String) // folder path
+        case text(String)  // file path rendered by TextPreviewView
         case message(String)
     }
 
@@ -31,6 +32,7 @@ final class PreviewPane: NSView {
         return h
     }()
     lazy var tileGrid = TileGridView(frame: bounds)
+    lazy var textPreview = TextPreviewView(frame: bounds)
     private let messageLabel: NSTextField = {
         let l = NSTextField(wrappingLabelWithString: "")
         l.alignment = .center
@@ -61,6 +63,8 @@ final class PreviewPane: NSView {
             target = vizHost
         case .tiles:
             target = tileGrid
+        case .text:
+            target = textPreview
         case .message(let s):
             messageLabel.stringValue = s
             target = messageLabel

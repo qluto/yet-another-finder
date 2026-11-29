@@ -45,6 +45,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private var dirSizesComplete = false
     private var scope = ""
     private var showFolderViz = false
+    /// Text files the user asked to render despite their size (`r`).
+    private var forcedRender: Set<String> = []
     /// Per-folder manual choice made with `v`; absent = decide from contents.
     private var vizModeOverride: [String: Bool] = [:] // path → prefers tiles
 
@@ -143,6 +145,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         table.keyHandler = { [weak self] e in self?.handleTableKey(e) ?? false }
         table.copyHandler = { [weak self] in self?.perform(.copyPath) }
         table.previewController = self
+        preview.textPreview.onForceRender = { [weak self] in self?.perform(.forceRender) }
 
         let scroll = NSScrollView()
         table.autoresizingMask = [.width]
@@ -364,6 +367,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         case .nextVisualization:
             showFolderViz.toggle()
             updatePreview()
+        case .forceRender:
+            if case .text(let p) = preview.content {
+                forcedRender.insert(p)
+                preview.textPreview.load(path: p, format: TextLoader.format(forExtension: (p as NSString).pathExtension) ?? .plain, force: true)
+            }
         case .toggleVizMode:
             guard let target = vizTarget() else { return }
             if case .tiles(let p) = preview.content, p == target.path {
@@ -621,6 +629,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         if r.item.isDataless {
             // Reading would trigger a cloud download; show metadata only.
             preview.show(.message("☁️ \(r.item.name)\nクラウド上のみ（\(Fmt.bytes(r.item.size))）\nプレビューはダウンロードを避けるため表示しません"))
+        } else if let format = TextPreviewView.format(for: r.item) {
+            // Markdown / code / text: our renderer (with size guard) instead of Quick Look.
+            if preview.content != .text(r.item.path) {
+                preview.show(.text(r.item.path))
+                preview.textPreview.load(path: r.item.path, format: format, force: forcedRender.contains(r.item.path))
+            }
         } else {
             preview.show(.file(r.item.url))
         }

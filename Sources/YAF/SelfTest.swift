@@ -7,6 +7,25 @@ import YAFCore
 @MainActor
 enum SelfTest {
     static func runIfRequested() {
+        if let i = CommandLine.arguments.firstIndex(of: "--render-file"), CommandLine.arguments.count > i + 2 {
+            // Snapshot of one real file's text preview (headless).
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let path = CommandLine.arguments[i + 1]
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 900), styleMask: [.titled], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .darkAqua)
+            let view = TextPreviewView(frame: window.contentView!.bounds)
+            view.autoresizingMask = [.width, .height]
+            window.contentView!.addSubview(view)
+            var done = false
+            view.load(path: path, format: TextLoader.format(forExtension: (path as NSString).pathExtension) ?? .plain, force: false) { _ in done = true }
+            while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
+            snapshot(window, view, CommandLine.arguments[i + 2])
+            print(view.infoText, String(format: "(load+style %.1f ms)", (view.lastTimings.load + view.lastTimings.style) * 1000))
+            exit(0)
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-text"), CommandLine.arguments.count > i + 1 {
+            exit(textPreview(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-zoom"), CommandLine.arguments.count > i + 2 {
             exit(zoom(dir: CommandLine.arguments[i + 1], out: CommandLine.arguments[i + 2]) ? 0 : 1)
         }
@@ -344,5 +363,93 @@ enum SelfTest {
         report("header stays stable after many zooms", !settled.contains("サムネイル") && !settled.contains("読み込み中") && settled.contains("\(items.count) 枚"),
                "\"\(settled)\"")
         return ok
+    }
+
+    /// Measures full rendering cost by size (to pick RenderPolicy thresholds), checks the size
+    /// guard, and writes snapshots of Markdown / code / suppressed previews.
+    static func textPreview(outDir: String) -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("yaf-textbench-\(UUID().uuidString)").path
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: dir) }
+        func pythonFile(_ lines: Int) -> String {
+            let block = [
+                "@dataclass", "class Item(Base):", "    \"\"\"A thing with a name.\"\"\"", "    name: str = 'item'  # default",
+                "    def total(self, values: list[int]) -> int:", "        return sum(v * 2 for v in values if v > 0x1F)", "",
+            ]
+            return (0..<lines).map { block[$0 % block.count] }.joined(separator: "\n")
+        }
+        func markdownFile(_ lines: Int) -> String {
+            let block = [
+                "## Section heading", "Some **bold** and *italic* text with `inline code` and a [link](https://example.com).",
+                "", "- first item", "- second item with **emphasis**", "", "```python", "def f(x):", "    return x + 1", "```",
+                "", "| a | b |", "|---|---|", "| 1 | 2 |", "", "> quoted note", "",
+            ]
+            return (0..<lines).map { block[$0 % block.count] }.joined(separator: "\n")
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        let view = TextPreviewView(frame: window.contentView!.bounds)
+        view.autoresizingMask = [.width, .height]
+        window.contentView!.addSubview(view)
+
+        func run(_ path: String, _ format: TextDocument.Format, force: Bool) -> (Double, Double, Double, Double) {
+            var done = false
+            let t0 = Date()
+            view.load(path: path, format: format, force: force) { _ in done = true }
+            while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.001)) }
+            let t1 = Date()
+            window.contentView!.layoutSubtreeIfNeeded()
+            window.contentView!.display() // first screen layout + draw
+            let draw = Date().timeIntervalSince(t1)
+            let total = Date().timeIntervalSince(t0)
+            return (view.lastTimings.load + view.lastTimings.style, view.lastTimings.apply, draw, total)
+        }
+        print("full render cost (force=true): load+style | apply on main | first draw | total")
+        for (fmtName, ext, make, format) in [("Python", "py", pythonFile, TextDocument.Format.code("Python")),
+                                             ("Markdown", "md", markdownFile, TextDocument.Format.markdown)] as [(String, String, (Int) -> String, TextDocument.Format)] {
+            for lines in [1_000, 5_000, 10_000, 20_000, 50_000] {
+                let p = dir + "/f\(lines).\(ext)"
+                fm.createFile(atPath: p, contents: Data(make(lines).utf8))
+                _ = run(p, format, force: true) // warm-up
+                let (bg, apply, draw, total) = run(p, format, force: true)
+                print(String(format: "  %-8@ %6d lines: %7.1f ms | %6.1f ms | %6.1f ms | %7.1f ms",
+                             fmtName as NSString, lines, bg * 1000, apply * 1000, draw * 1000, total * 1000))
+            }
+        }
+        // Guard behaviour with the default policy.
+        var ok = true
+        let big = dir + "/f50000.py"
+        let (_, applyS, drawS, totalS) = run(big, .code("Python"), force: false)
+        let suppressed: Bool = { if case .suppressed? = view.lastDecision { return true }; return false }()
+        print(String(format: "guarded 50,000-line file: suppressed=%@ banner=%@ total %.1f ms (apply %.1f, draw %.1f)",
+                     "\(suppressed)", "\(view.bannerVisible)", totalS * 1000, applyS * 1000, drawS * 1000))
+        ok = ok && suppressed && view.bannerVisible
+        snapshot(window, view, outDir + "/text-suppressed.png")
+        _ = run(dir + "/f1000.md", .markdown, force: false)
+        ok = ok && !view.bannerVisible
+        snapshot(window, view, outDir + "/text-markdown.png")
+        _ = run(dir + "/f1000.py", .code("Python"), force: false)
+        snapshot(window, view, outDir + "/text-python.png")
+        print("info line:", view.infoText)
+        return ok
+    }
+
+    /// Snapshot composited on the dark window background (views draw no background of their own).
+    static func snapshot(_ window: NSWindow, _ view: NSView, _ path: String) {
+        window.contentView!.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let out = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: rep.pixelsWide, pixelsHigh: rep.pixelsHigh, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        out.size = rep.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: out)
+        NSColor(white: 0.12, alpha: 1).setFill()
+        NSRect(origin: .zero, size: rep.size).fill()
+        rep.draw(in: NSRect(origin: .zero, size: rep.size), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+        try? out.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
 }

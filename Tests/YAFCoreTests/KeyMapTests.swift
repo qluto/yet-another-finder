@@ -25,5 +25,6 @@ import Testing
         #expect(run([KeyPress("d", .control), KeyPress("u", .control)]) == [.page(1), .page(-1)])
         #expect(run([KeyPress(" ")]) == [.quickLook])
         #expect(run([KeyPress("v")]) == [.toggleVizMode])
+        #expect(run([KeyPress("r")]) == [.forceRender])
     }
 }
