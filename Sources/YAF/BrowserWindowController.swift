@@ -62,8 +62,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private var statsGen = 0
     /// The folder changed on disk while search (or a paste prompt) was up: re-read it afterwards.
     private var listingStale = false
-    /// Set when the selection moves only because rows shifted around the same item.
-    private var suppressPreviewOnce = false
+    /// True while `reloadListingIfChanged` rebuilds the rows and restores the cursor.
+    private var reloadingListing = false
     /// key → (index generation, entry count, when) of the last stats computation.
     private var lastStatsAt: [String: (Int, Int, Date)] = [:]
     private var previewWork: DispatchWorkItem?
@@ -964,7 +964,7 @@ extension BrowserWindowController: NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        if suppressPreviewOnce { suppressPreviewOnce = false; return }
+        if reloadingListing { return }
         updatePreview()
     }
 
@@ -1297,21 +1297,22 @@ extension BrowserWindowController {
         let oldRow = table.selectedRow
         items = list
         rows = list.map { Row(item: $0, display: $0.name, highlights: []) }
+        // reloadData drops the selection when the row count changes; put the cursor back on the
+        // same item (or its old position) without the preview reacting to the interim states.
+        reloadingListing = true
         table.reloadData()
-        statusLabel.stringValue = L.items(items.count)
         let row = old.flatMap { o in rows.firstIndex { $0.item.name == o.name } } ?? min(max(oldRow, 0), rows.count - 1)
         if rows.indices.contains(row) {
-            if row != oldRow {
-                // Same item at a new position: move the highlight without reloading the preview.
-                suppressPreviewOnce = rows[row].item == old
-                select(row: row)
-                suppressPreviewOnce = false
-            } else if rows[row].item != old {
-                updatePreview() // the selected file itself changed (size/time) or was replaced
-            }
+            table.selectRowIndexes([row], byExtendingSelection: false)
+            table.scrollRowToVisible(row)
         } else {
-            select(row: -1)
+            table.deselectAll(nil)
         }
+        reloadingListing = false
+        statusLabel.stringValue = L.items(items.count)
+        // Same item under the cursor: leave the preview alone. Otherwise (it changed, was
+        // replaced, or the cursor moved to a neighbour) show the new one.
+        if selectedRow?.item != old { updatePreview() }
         refreshDirSizes(force: false)
     }
 

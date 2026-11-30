@@ -770,10 +770,22 @@ enum SelfTest {
         let t1 = wait { c.rowNamesForTesting.contains("a2.txt") }
         report("external add shows in the listing", t1 != nil, ms(t1))
         report("cursor stays on its item", c.selectedName == "b.txt", c.selectedName ?? "nil")
+        // 1b. A file added after the cursor (its row index stays the same).
+        file("zz-after.txt")
+        let t1b = wait { c.rowNamesForTesting.contains("zz-after.txt") }
+        spin(0.3)
+        report("add after the cursor keeps it", t1b != nil && c.selectedName == "b.txt", "\(c.selectedName ?? "nil") rows=\(c.rowNamesForTesting)")
         // 2. …and removes one.
         try? fm.removeItem(atPath: root + "/c.txt")
         let t2 = wait { !c.rowNamesForTesting.contains("c.txt") }
         report("external delete leaves the listing", t2 != nil, ms(t2))
+        // 2b. The file under the cursor is deleted elsewhere: the cursor lands on a neighbour.
+        file("b2.txt"); _ = wait { c.rowNamesForTesting.contains("b2.txt") }
+        c.selectForTesting("b2.txt")
+        try? fm.removeItem(atPath: root + "/b2.txt")
+        let t2b = wait { !c.rowNamesForTesting.contains("b2.txt") }
+        report("deleting the cursor's file moves it to a neighbour", t2b != nil && c.selectedName != nil, c.selectedName ?? "nil")
+        c.selectForTesting("b.txt")
 
         // 3. During a search, a new match deep down appears; search mode and the pick are kept.
         c.beginSearchForTesting("zebra")
