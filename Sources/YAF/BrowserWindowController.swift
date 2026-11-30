@@ -60,7 +60,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private var searchInfo = ""
     private let statsQueue = DispatchQueue(label: "yaf.stats", qos: .userInitiated)
     private var statsGen = 0
-    private var lastStatsAt: [String: (Int, Date)] = [:]
+    /// The folder changed on disk while search (or a paste prompt) was up: re-read it afterwards.
+    private var listingStale = false
+    /// Set when the selection moves only because rows shifted around the same item.
+    private var suppressPreviewOnce = false
+    /// key → (index generation, entry count, when) of the last stats computation.
+    private var lastStatsAt: [String: (Int, Int, Date)] = [:]
     private var previewWork: DispatchWorkItem?
 
     // Shelf
@@ -120,6 +125,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         window.setFrameAutosaveName("YAFBrowser")
         if !window.setFrameUsingName("YAFBrowser") { window.center() }
         indexer.onProgress = { [weak self] in self?.indexProgressed() }
+        indexer.onFocusChanged = { [weak self] in self?.reloadListingIfChanged() }
         NotificationCenter.default.addObserver(forName: L.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyLanguage() }
         }
@@ -398,6 +404,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         return (table.view(atColumn: 0, row: i, makeIfNecessary: true) as? NameCell)?.isShelvedForTesting ?? false
     }
     var statusTextForTesting: String { statusLabel.stringValue }
+    var isSearchingForTesting: Bool { mode == .search }
+    func endSearchForTesting() { endSearch(restore: true) }
+    var indexForTesting: FileIndex? { indexer.index }
+    var lastIndexUpdateForTesting: IndexUpdateResult? { indexer.lastUpdate }
+    var tableBuildsForTesting: Int { indexer.tableBuildsForTesting }
     func beginSearchForTesting(_ q: String) {
         perform(.beginSearch)
         searchField.stringValue = q
@@ -426,6 +437,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         if mode == .search { endSearch(restore: false) }
         showFolderViz = false
         let (list, err) = DirectoryListing.list(path, includeHidden: includeHidden)
+        listingStale = false
         items = list
         rows = list.map { Row(item: $0, display: $0.name, highlights: []) }
         dirSizes = [:]
@@ -617,6 +629,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         let idx = selected.flatMap { s in rows.firstIndex { $0.item.path == s.path } } ?? selectionMemory[currentPath].flatMap { n in rows.firstIndex { $0.item.name == n } } ?? 0
         select(row: rows.isEmpty ? -1 : idx)
         statusLabel.stringValue = L.items(items.count)
+        if listingStale { reloadListingIfChanged() } // changed while the search was open
     }
 
     private func queryChanged(_ text: String) {
@@ -624,7 +637,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         runSearch()
     }
 
-    private func runSearch() {
+    /// - Parameter keepSelection: the index changed underneath (walk progress or a file change):
+    ///   stay on the user's pick instead of jumping to the best hit.
+    private func runSearch(keepSelection: Bool = false) {
         guard mode == .search else { return }
         if query.isEmpty {
             searchBox.latest.add(1, ordering: .relaxed)
@@ -666,7 +681,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
                     self.table.reloadData()
                     let keep = previous.flatMap { p in rows.firstIndex { $0.item.path == p } }
                     // Stay on the user's pick while results stream in; otherwise take the best hit.
-                    self.select(row: rows.isEmpty ? -1 : (res.refined || !snap.complete ? (keep ?? 0) : 0))
+                    self.select(row: rows.isEmpty ? -1 : (res.refined || keepSelection || !snap.complete ? (keep ?? 0) : 0))
                     self.updateStatusForSearch(total: res.total, elapsed: res.elapsed, indexed: snap.entryCount, complete: snap.complete)
                 }
             }
@@ -689,7 +704,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private func indexProgressed() {
         updateIndexLabel()
-        if mode == .search && !query.isEmpty { runSearch() }
+        if mode == .search && !query.isEmpty { runSearch(keepSelection: true) }
         refreshDirSizes(force: false)
         if case .directory = preview.content { refreshViz(force: false) }
         if case .overview = preview.content { refreshViz(force: false) }
@@ -706,12 +721,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     /// Throttled: at most every 0.5 s while the walk is running, and once when it finishes.
     private func shouldRecompute(_ key: String, _ snap: FileIndex.Snapshot, force: Bool) -> Bool {
-        if force { lastStatsAt[key] = (snap.entryCount, Date()); return true }
-        if let (n, t) = lastStatsAt[key] {
-            if n == snap.entryCount { return false }
+        if force { lastStatsAt[key] = (snap.indexID, snap.entryCount, Date()); return true }
+        if let (gen, n, t) = lastStatsAt[key] {
+            // Same generation and count = same content (the walk only appends within a generation).
+            if gen == snap.indexID && n == snap.entryCount { return false }
             if !snap.complete && Date().timeIntervalSince(t) < 0.5 { return false }
         }
-        lastStatsAt[key] = (snap.entryCount, Date())
+        lastStatsAt[key] = (snap.indexID, snap.entryCount, Date())
         return true
     }
 
@@ -938,6 +954,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         searchBox.latest.add(1, ordering: .relaxed)
+        indexer.shutdown()
     }
 }
 
@@ -947,6 +964,7 @@ extension BrowserWindowController: NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if suppressPreviewOnce { suppressPreviewOnce = false; return }
         updatePreview()
     }
 
@@ -1268,14 +1286,44 @@ extension BrowserWindowController {
         }
     }
 
+    /// The folder on screen changed on disk (FSEvents): re-read it in place. Unlike `navigate`, this
+    /// keeps search mode, the folder view and the preview; nothing happens if the listing is the same.
+    func reloadListingIfChanged() {
+        guard mode == .normal, case .idle = pasteState else { listingStale = true; return }
+        listingStale = false
+        let (list, err) = DirectoryListing.list(currentPath, includeHidden: includeHidden)
+        guard err == 0, list != items else { return }
+        let old = selectedRow?.item
+        let oldRow = table.selectedRow
+        items = list
+        rows = list.map { Row(item: $0, display: $0.name, highlights: []) }
+        table.reloadData()
+        statusLabel.stringValue = L.items(items.count)
+        let row = old.flatMap { o in rows.firstIndex { $0.item.name == o.name } } ?? min(max(oldRow, 0), rows.count - 1)
+        if rows.indices.contains(row) {
+            if row != oldRow {
+                // Same item at a new position: move the highlight without reloading the preview.
+                suppressPreviewOnce = rows[row].item == old
+                select(row: row)
+                suppressPreviewOnce = false
+            } else if rows[row].item != old {
+                updatePreview() // the selected file itself changed (size/time) or was replaced
+            }
+        } else {
+            select(row: -1)
+        }
+        refreshDirSizes(force: false)
+    }
+
     /// Something changed on disk under these folders: refresh the listing and re-index if affected.
     func filesChanged(_ folders: Set<String>, select name: String?) {
         guard let root = indexer.index?.root ?? Optional(currentPath) else { return }
         let rootPrefix = root == "/" ? "/" : root + "/"
         let touchesIndex = folders.contains { $0 == root || $0.hasPrefix(rootPrefix) }
         let touchesView = folders.contains { $0 == currentPath || $0.hasPrefix(currentPath == "/" ? "/" : currentPath + "/") }
-        if touchesIndex { indexer.invalidate() }
-        guard touchesView || touchesIndex else { return }
+        // Patch just those folders into the index (FSEvents would too, a moment later).
+        if touchesIndex { indexer.refresh(folders: folders) }
+        guard touchesView else { return }
         if mode == .search { endSearch(restore: false) }
         navigate(to: currentPath, select: name ?? selectedRow?.item.name, record: false)
     }

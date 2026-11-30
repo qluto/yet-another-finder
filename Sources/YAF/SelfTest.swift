@@ -11,6 +11,9 @@ enum SelfTest {
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-overview"), CommandLine.arguments.count > i + 1 {
             exit(overview(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
         }
+        if CommandLine.arguments.contains("--selftest-fsevents") {
+            exit(fsevents() ? 0 : 1)
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-shelf"), CommandLine.arguments.count > i + 1 {
             exit(shelf(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
         }
@@ -722,6 +725,117 @@ enum SelfTest {
     }
 
     /// Shelf end to end in a temp tree, headless: y / Y / drop, p with conflicts, P, u, esc, persistence.
+    /// FSEvents: changes made by other apps show up in the listing, search and index without a
+    /// re-walk; search mode and the cursor stay put. Temp folder only, never on screen.
+    static func fsevents() -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("yaf-fsev-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        func file(_ p: String, _ text: String = "x") {
+            try? fm.createDirectory(atPath: ((root + "/" + p) as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            fm.createFile(atPath: root + "/" + p, contents: Data(text.utf8))
+        }
+        file("a.txt"); file("b.txt"); file("c.txt"); file("sub/deep/zebra-0.txt"); file("sub/deep/the-long-zebra-file.txt"); file("sub/other.txt")
+        let store = ShelfStore(defaultsKey: nil)
+        let c = BrowserWindowController(path: root, shelf: store)
+        let window = c.window!
+        window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+        var ok = true
+        func report(_ name: String, _ cond: Bool, _ detail: String) {
+            ok = ok && cond
+            print("  \(cond ? "ok" : "NG") \(name): \(detail)")
+        }
+        func spin(_ t: Double) {
+            let end = Date().addingTimeInterval(t)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        }
+        /// Waits until `cond` holds; returns the seconds it took (nil on timeout).
+        func wait(_ limit: Double = 5, _ cond: () -> Bool) -> Double? {
+            let t0 = Date()
+            while Date().timeIntervalSince(t0) < limit {
+                if cond() { return Date().timeIntervalSince(t0) }
+                spin(0.01)
+            }
+            return nil
+        }
+        func ms(_ t: Double?) -> String { t.map { String(format: "%.0fms", $0 * 1000) } ?? "timeout" }
+        _ = wait { c.indexForTesting?.snapshot().complete == true && c.folderTableReadyForTesting }
+        spin(0.5) // let the stream settle
+        let index = c.indexForTesting
+        c.selectForTesting("b.txt")
+
+        // 1. Another app adds a file to the folder on screen.
+        file("a2.txt")
+        let t1 = wait { c.rowNamesForTesting.contains("a2.txt") }
+        report("external add shows in the listing", t1 != nil, ms(t1))
+        report("cursor stays on its item", c.selectedName == "b.txt", c.selectedName ?? "nil")
+        // 2. …and removes one.
+        try? fm.removeItem(atPath: root + "/c.txt")
+        let t2 = wait { !c.rowNamesForTesting.contains("c.txt") }
+        report("external delete leaves the listing", t2 != nil, ms(t2))
+
+        // 3. During a search, a new match deep down appears; search mode and the pick are kept.
+        c.beginSearchForTesting("zebra")
+        _ = wait { c.rowNamesForTesting.count == 2 }
+        // Pick the hit that is not on top, so "jump to the best hit" would be visible.
+        let pick = "the-long-zebra-file.txt" // ranks below zebra-*: never the best hit
+        c.selectForTesting(pick)
+        file("sub/deep/zebra-1.txt")
+        let t3 = wait { c.rowNamesForTesting.contains("zebra-1.txt") }
+        report("new match appears in open search", t3 != nil, "\(ms(t3)) rows=\(c.rowNamesForTesting)")
+        report("still searching, cursor kept", c.isSearchingForTesting && c.selectedName == pick, "\(c.selectedName ?? "nil") (picked \(pick))")
+        report("index patched, not re-walked", c.indexForTesting === index, "relisted=\(c.lastIndexUpdateForTesting?.relisted ?? [])")
+        if let u = c.lastIndexUpdateForTesting { print(String(format: "    update took %.2fms", u.seconds * 1000)) }
+
+        // 4. A whole folder disappears: its files leave the index.
+        try? fm.removeItem(atPath: root + "/sub")
+        let t4 = wait { !c.rowNamesForTesting.contains { $0.hasPrefix("zebra") } }
+        report("deleted folder's files leave search", t4 != nil, "\(ms(t4)) rows=\(c.rowNamesForTesting)")
+        c.endSearchForTesting()
+        spin(0.2)
+
+        // 5. YAF's own trash: patched at once, same index; the FSEvents echo changes nothing.
+        c.selectForTesting("a.txt")
+        store.trash = { url in
+            let to = URL(fileURLWithPath: root + "/../yaf-fsev-trash-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: url, to: to)
+            return to
+        }
+        c.perform(.trash)
+        let t5 = wait { !c.rowNamesForTesting.contains("a.txt") }
+        spin(1.0) // the echo
+        report("own trash updates list and index in place", t5 != nil && c.indexForTesting === index, ms(t5))
+        c.perform(.undo)
+        _ = wait { c.rowNamesForTesting.contains("a.txt") }
+        report("undo comes back", c.rowNamesForTesting.contains("a.txt"), "\(c.rowNamesForTesting)")
+        let leftovers = (try? fm.contentsOfDirectory(atPath: root + "/..").filter { $0.hasPrefix("yaf-fsev-trash-") }) ?? []
+        for l in leftovers { try? fm.removeItem(atPath: root + "/../" + l) }
+
+        // 6. A file that keeps growing (download, log, build): index work stays throttled.
+        spin(1.2)
+        let builds0 = c.tableBuildsForTesting
+        let log = FileHandle(forWritingAtPath: { file("grow.log"); return root + "/grow.log" }())
+        let t6 = Date()
+        var n = 0
+        while Date().timeIntervalSince(t6) < 4 {
+            log?.seekToEndOfFile(); log?.write(Data(repeating: 0x41, count: 4096))
+            file("build/out-\(n).o"); n += 1 // a build also keeps adding files
+            spin(0.05)
+        }
+        try? log?.close()
+        spin(1.5)
+        let builds = c.tableBuildsForTesting - builds0
+        report("4 s of writes: table rebuilt at most ~once a second", builds >= 1 && builds <= 6, "\(builds) rebuilds")
+        let outs = c.indexForTesting?.snapshot().chunks.reduce(0) { acc, ch in acc + (0..<ch.count).filter { ch.path($0).hasPrefix("build/out-") }.count } ?? -1
+        report("…all \(n) new files indexed", outs == n, "\(outs)")
+        let size = c.indexForTesting?.snapshot().chunks.lazy.compactMap { ch in (0..<ch.count).first { ch.path($0) == "grow.log" }.map { ch.sizes[$0] } }.first
+        let real = (try? fm.attributesOfItem(atPath: root + "/grow.log")[.size] as? Int64) ?? -1
+        report("…and the index ends up with the final size", size == real, "index=\(size ?? -1) disk=\(real)")
+        window.close()
+        return ok
+    }
+
     static func shelf(outDir: String) -> Bool {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let fm = FileManager.default

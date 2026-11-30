@@ -31,18 +31,82 @@ public final class CancelToken: @unchecked Sendable {
     public var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 }
 
+/// What the walker does with one directory entry. Shared by the full walk and the incremental
+/// updater so the two can never disagree about what is indexed or descended into.
+struct EntryRules: Sendable {
+    let options: WalkOptions
+    let rootDevice: Int32
+    let pruned: Set<[UInt8]>
+    let packages: Set<[UInt8]>
+
+    init(options: WalkOptions, rootDevice: Int32) {
+        self.options = options
+        self.rootDevice = rootDevice
+        pruned = Set(options.prunedNames.map { Array($0.utf8) })
+        packages = Set(options.packageExtensions.map { Array($0.lowercased().utf8) })
+    }
+
+    /// nil → not indexed (hidden while hidden files are off). Otherwise its flags, and whether
+    /// the walk goes inside it.
+    func classify(_ e: borrowing RawEntry) -> (flags: EntryFlags, descend: Bool)? {
+        let hidden = e.isHidden
+        if hidden && !options.includeHidden { return nil }
+        var f: EntryFlags = []
+        if hidden { f.insert(.hidden) }
+        if e.isDataless { f.insert(.dataless) }
+        var descend = false
+        switch e.kind {
+        case .directory:
+            f.insert(.directory)
+            if Self.isPackage(e.name, packages) {
+                f.insert(.package)
+            } else {
+                // Dataless dirs are cloud placeholders: listing them would materialize them.
+                let name = Array(e.name), sameDevice = e.device == rootDevice, dataless = e.isDataless
+                descend = sameDevice && !dataless && !pruned.contains(name)
+            }
+        case .symlink: f.insert(.symlink)
+        default: break
+        }
+        return (f, descend)
+    }
+
+    /// Same decision from what the index stored (device is not stored: entries on another
+    /// device are caught when the updater lstat()s the folder before listing it).
+    func descends(name: some Collection<UInt8>, flags f: EntryFlags) -> Bool {
+        f.contains(.directory) && !f.contains(.package) && !f.contains(.dataless) && !f.contains(.symlink)
+            && !pruned.contains(Array(name))
+    }
+
+    static func isPackage(_ name: UnsafeRawBufferPointer, _ exts: Set<[UInt8]>) -> Bool {
+        guard let dot = name.lastIndex(of: UInt8(ascii: ".")), dot > 0 else { return false }
+        let ext = name[(dot + 1)...].map { ($0 >= 65 && $0 <= 90) ? $0 | 0x20 : $0 }
+        return exts.contains(ext)
+    }
+
+    /// NFC form of a name, as stored in the index (APFS keeps whatever form the creator used).
+    static func nfc(_ name: UnsafeRawBufferPointer) -> [UInt8] {
+        name.contains(where: { $0 >= 0x80 })
+            ? Array(String(decoding: name, as: UTF8.self).precomposedStringWithCanonicalMapping.utf8)
+            : Array(name)
+    }
+}
+
+/// A directory to list: its on-disk path and its index-relative path (NFC).
+struct WalkItem: Sendable {
+    var absPath: String
+    var relPath: [UInt8]
+    /// The folder's own mtime as listed in its parent (0 for walk roots).
+    var mtime: Int64 = 0
+}
+
 /// Breadth-agnostic parallel tree walk: a shared LIFO of directories serviced by
 /// one worker per core. Never follows symlinks, never crosses devices, and skips
 /// unreadable (EACCES/EPERM, TCC-protected) directories without stalling.
 public enum ParallelWalker {
-    private struct WorkItem {
-        var absPath: String
-        var relPath: [UInt8]
-    }
-
     private final class Queue: @unchecked Sendable {
         let cond = NSCondition()
-        var stack: [WorkItem] = []
+        var stack: [WalkItem] = []
         var active = 0
         var stopped = false
     }
@@ -59,17 +123,24 @@ public enum ParallelWalker {
             index.markComplete(elapsed: 0)
             return 0
         }
-        let rootDev = rootStat.st_dev
+        let rules = EntryRules(options: options, rootDevice: rootStat.st_dev)
+        let total = walk([WalkItem(absPath: root == "/" ? "" : root, relPath: [])], rules: rules,
+                         lister: lister, cancel: cancel) { index.append($0) }
+        index.markComplete(elapsed: Date().timeIntervalSince(started))
+        return total
+    }
+
+    /// Walks the given directories and everything below them. Each directory's entries land
+    /// contiguously in one chunk (chunks are only cut between directories).
+    static func walk(_ start: [WalkItem], rules: EntryRules, lister: some DirectoryLister,
+                     cancel: CancelToken, emit: @escaping @Sendable (IndexChunk) -> Void) -> Int {
         let q = Queue()
-        q.stack.append(WorkItem(absPath: root == "/" ? "" : root, relPath: []))
-        let pruned = Set(options.prunedNames.map { Array($0.utf8) })
-        let packages = Set(options.packageExtensions.map { Array($0.lowercased().utf8) })
+        q.stack = start
         let total = Atomic(0)
 
-        DispatchQueue.concurrentPerform(iterations: options.threads) { _ in
+        DispatchQueue.concurrentPerform(iterations: rules.options.threads) { _ in
             var builder = ChunkBuilder()
-            var subdirs: [WorkItem] = []
-            var listed = 0
+            var subdirs: [WalkItem] = []
             while true {
                 q.cond.lock()
                 while q.stack.isEmpty && q.active > 0 && !q.stopped { q.cond.wait() }
@@ -87,29 +158,8 @@ public enum ParallelWalker {
                     break
                 }
 
-                _ = lister.forEachEntry(inDirectory: item.absPath.isEmpty ? "/" : item.absPath) { e in
-                    if !options.includeHidden && e.isHidden { return }
-                    var f: EntryFlags = []
-                    if e.isHidden { f.insert(.hidden) }
-                    if e.isDataless { f.insert(.dataless) }
-                    switch e.kind {
-                    case .directory:
-                        f.insert(.directory)
-                        if isPackage(e.name, packages) {
-                            f.insert(.package)
-                        } else if e.device == rootDev && !e.isDataless && !pruned.contains(Array(e.name)) {
-                            // Dataless dirs are cloud placeholders: listing them would materialize them.
-                            let rel = item.relPath.isEmpty ? Array(e.name) : item.relPath + [UInt8(ascii: "/")] + Array(e.name)
-                            let abs = item.absPath + "/" + String(decoding: e.name, as: UTF8.self)
-                            subdirs.append(WorkItem(absPath: abs, relPath: rel))
-                        }
-                    case .symlink: f.insert(.symlink)
-                    default: break
-                    }
-                    builder.append(dirPrefix: item.relPath, name: e.name, size: e.size, mtime: e.mtime, flags: f)
-                    listed += 1
-                }
-                if builder.count >= ChunkBuilder.capacity, let c = builder.take() { index.append(c) }
+                _ = list(item, rules: rules, lister: lister, into: &builder) { subdirs.append($0) }
+                if builder.count >= ChunkBuilder.capacity, let c = builder.take() { total.add(c.count, ordering: .relaxed); emit(c) }
 
                 q.cond.lock()
                 q.stack.append(contentsOf: subdirs)
@@ -118,16 +168,23 @@ public enum ParallelWalker {
                 q.cond.unlock()
                 subdirs.removeAll(keepingCapacity: true)
             }
-            if let c = builder.take() { index.append(c) }
-            total.add(listed, ordering: .relaxed)
+            if let c = builder.take() { total.add(c.count, ordering: .relaxed); emit(c) }
         }
-        index.markComplete(elapsed: Date().timeIntervalSince(started))
         return total.load(ordering: .relaxed)
     }
 
-    private static func isPackage(_ name: UnsafeRawBufferPointer, _ exts: Set<[UInt8]>) -> Bool {
-        guard let dot = name.lastIndex(of: UInt8(ascii: ".")), dot > 0 else { return false }
-        let ext = name[(dot + 1)...].map { ($0 >= 65 && $0 <= 90) ? $0 | 0x20 : $0 }
-        return exts.contains(ext)
+    /// Lists one directory into `builder` (all of it, never split) and reports the subdirectories
+    /// to descend into. Returns 0 or an errno.
+    static func list(_ item: WalkItem, rules: EntryRules, lister: some DirectoryLister,
+                     into builder: inout ChunkBuilder, subdir: (WalkItem) -> Void) -> Int32 {
+        lister.forEachEntry(inDirectory: item.absPath.isEmpty ? "/" : item.absPath) { e in
+            guard let (f, descend) = rules.classify(e) else { return }
+            if descend {
+                let name = EntryRules.nfc(e.name)
+                let rel = item.relPath.isEmpty ? name : item.relPath + [UInt8(ascii: "/")] + name
+                subdir(WalkItem(absPath: item.absPath + "/" + String(decoding: e.name, as: UTF8.self), relPath: rel, mtime: e.mtime))
+            }
+            builder.append(dirPrefix: item.relPath, name: e.name, size: e.size, mtime: e.mtime, flags: f)
+        }
     }
 }

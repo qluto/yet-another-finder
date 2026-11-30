@@ -95,6 +95,20 @@ struct ChunkBuilder {
         }
     }
 
+    /// Copies entry `i` of an existing chunk (already NFC), optionally with a new mtime.
+    mutating func appendCopy(_ c: IndexChunk, _ i: Int, mtime: Int64) {
+        let s = Int(c.starts[i]), e = Int(c.starts[i + 1])
+        bytes.append(contentsOf: c.bytes[s..<e])
+        lower.append(contentsOf: c.lower[s..<e])
+        starts.append(UInt32(bytes.count))
+        baseOffsets.append(c.baseOffsets[i])
+        sizes.append(c.sizes[i])
+        mtimes.append(mtime)
+        flags.append(c.flags[i])
+    }
+
+    static let emptyChunk = IndexChunk(bytes: [], lower: [], starts: [0], baseOffsets: [], sizes: [], mtimes: [], flags: [])
+
     mutating func take() -> IndexChunk? {
         guard count > 0 else { return nil }
         let c = IndexChunk(bytes: bytes, lower: lower, starts: starts, baseOffsets: baseOffsets,
@@ -111,16 +125,21 @@ public final class FileIndex: Sendable {
     /// Unique per index (unlike ObjectIdentifier, never reused after deallocation).
     public let id: Int
     private struct State {
+        /// Changes whenever existing entries change (not when the walk appends): positions
+        /// from an older generation must not be reused.
+        var generation: Int
         var chunks: [IndexChunk] = []
         var entryCount = 0
         var complete = false
         var elapsed: Double = 0
     }
-    private let state = Mutex(State())
+    private let state: Mutex<State>
 
     public init(root: String) {
         self.root = root
-        self.id = Self.nextID.add(1, ordering: .relaxed).newValue
+        let id = Self.nextID.add(1, ordering: .relaxed).newValue
+        self.id = id
+        state = Mutex(State(generation: id))
     }
 
     public func append(_ chunk: IndexChunk) {
@@ -130,12 +149,20 @@ public final class FileIndex: Sendable {
         }
     }
 
+    /// Swaps in updated chunks (incremental update of a complete index) under a new generation.
+    func replace(chunks: [IndexChunk]) {
+        let gen = Self.nextID.add(1, ordering: .relaxed).newValue
+        let n = chunks.reduce(0) { $0 + $1.count }
+        state.withLock { $0.chunks = chunks; $0.entryCount = n; $0.generation = gen }
+    }
+
     func markComplete(elapsed: Double) {
         state.withLock { $0.complete = true; $0.elapsed = elapsed }
     }
 
     public struct Snapshot: Sendable {
-        /// Identity of the index this came from; results are only comparable within one index.
+        /// Identity of the index *generation* this came from; chunk positions are only comparable
+        /// within one generation (an incremental update starts a new one).
         public let indexID: Int
         public let chunks: [IndexChunk]
         public let entryCount: Int
@@ -144,7 +171,6 @@ public final class FileIndex: Sendable {
     }
 
     public func snapshot() -> Snapshot {
-        let id = self.id
-        return state.withLock { Snapshot(indexID: id, chunks: $0.chunks, entryCount: $0.entryCount, complete: $0.complete, elapsed: $0.elapsed) }
+        return state.withLock { Snapshot(indexID: $0.generation, chunks: $0.chunks, entryCount: $0.entryCount, complete: $0.complete, elapsed: $0.elapsed) }
     }
 }

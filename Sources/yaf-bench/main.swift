@@ -128,3 +128,29 @@ if let table = FolderTable.build(snap) {
         print(String(format: "  scope %-40@ scan %7.2f ms  table %6.3f ms", (scope.isEmpty ? "(root)" : scope) as NSString, scan * 1000, fast * 1000))
     }
 }
+
+// Incremental update (FSEvents path): re-reading changed folders vs. walking everything again.
+// Read-only: folders are re-read as they are, nothing on disk is touched.
+do {
+    print("--- incremental update (vs. full walk above) ---")
+    let opts = WalkOptions(includeHidden: hidden)
+    let (updater, initT) = time("") { IndexUpdater(index: index, options: opts) }
+    if let updater {
+        print(String(format: "updater setup (folder map): %.0f ms", initT * 1000))
+        let snapNow = index.snapshot()
+        let dirs = snapNow.chunks.prefix(2).flatMap { c in (0..<c.count).filter { c.flags[$0].contains(.directory) && !c.flags[$0].contains(.package) }.map { c.path($0) } }
+            .filter { updater.isIndexedFolder($0) }.prefix(3)
+        for d in [""] + dirs {
+            let (r, t) = bestOf2 { updater.apply([IndexChange(relPath: d)]) }
+            print(String(format: "  re-read %-40@ %7.2f ms  (changed=%@)", (d.isEmpty ? "(root)" : d) as NSString, t * 1000, r.changed ? "yes" : "no"))
+        }
+        if let d = dirs.first {
+            let (r, t) = bestOf2 { updater.apply([IndexChange(relPath: d, recursive: true)]) }
+            print(String(format: "  rescan subtree %-33@ %7.2f ms  (%d folders walked)", d as NSString, t * 1000, r.walked))
+        }
+        let many = Array(snapNow.chunks.flatMap { c in (0..<c.count).filter { c.flags[$0].contains(.directory) }.map { c.path($0) } }.filter { updater.isIndexedFolder($0) }.prefix(500))
+        let (_, tm) = bestOf2 { updater.apply(many.map { IndexChange(relPath: $0) }) }
+        print(String(format: "  re-read %d folders at once: %.1f ms", many.count, tm * 1000))
+        print(String(format: "  entries after: %d (before %d)", index.snapshot().entryCount, snapNow.entryCount))
+    }
+}
