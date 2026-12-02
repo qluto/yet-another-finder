@@ -93,12 +93,12 @@ public enum L {
 
     // MARK: Search / index
     public static var searchPlaceholder: String {
-        t("このフォルダ以下を検索（スペース区切りで AND、大文字を含むと大小区別）",
-          "Search below this folder (spaces = AND, an upper-case letter makes it case-sensitive)")
+        t("このフォルダ以下を検索（スペースで AND · ext:md kind:image >10mb new:7d で絞り込み）",
+          "Search below this folder (spaces = AND · narrow with ext:md kind:image >10mb new:7d)")
     }
     public static var keyHints: String {
-        t("で検索 · j/k 移動 · l/⏎ 開く · h 上へ · space Quick Look · y シェルフ · p/P 貼り付け · v 表示切替 · . 隠しファイル",
-          "search · j/k move · l/⏎ open · h up · space Quick Look · y shelf · p/P paste · v view · . hidden files")
+        t("で検索 · j/k 移動 · l/⏎ 開く · h 上へ · z ジャンプ · : パス · f 絞り込み · cw 名前変更 · cp 複製 · a/A 新規 · sn/ss/sm 並べ替え · y シェルフ · p/P 貼り付け · dd ゴミ箱 · u 取り消し",
+          "search · j/k move · l/⏎ open · h up · z jump · : path · f filter · cw rename · cp duplicate · a/A new · sn/ss/sm sort · y shelf · p/P paste · dd trash · u undo")
     }
     public static var searchHints: String {
         t("⏎ 移動 · ⌘⏎ 開く · ↑↓/⌃n⌃p 選択 · tab リストへ · esc 終了",
@@ -217,8 +217,8 @@ public enum L {
     // MARK: Shelf
     public static func shelfTitle(_ n: Int) -> String { lang == .ja ? "シェルフ \(num(n)) 項目" : "Shelf · \(en(n, "item", "items"))" }
     public static var shelfHints: String {
-        t("p ここにコピー · P ここに移動 · y 下ろす · X 全部下ろす · ドラッグで他のアプリへ",
-          "p copy here · P move here · y unshelve · X unshelve all · drag to other apps")
+        t("p ここにコピー · P ここに移動 · y 下ろす · X 全部下ろす · D ゴミ箱へ · ドラッグで他のアプリへ",
+          "p copy here · P move here · y unshelve · X unshelve all · D trash · drag to other apps")
     }
     public static var shelfDropHere: String { t("ドロップしてシェルフに追加", "Drop to add to the shelf") }
     public static var measuring: String { t("計測中…", "measuring…") }

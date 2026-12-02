@@ -49,6 +49,7 @@ public final class SearchSession {
         var next = [[Hit]](repeating: [], count: chunks.count)
         let scope = self.scope
         let scanned = Atomicish()
+        let filter = query.filter, hasFilter = !query.filter.isEmpty, hasTerms = query.hasTerms
 
         next.withUnsafeMutableBufferPointer { buffer in
             let out = UnsafeSendableBuffer(base: buffer.baseAddress!)
@@ -57,6 +58,7 @@ public final class SearchSession {
                 let buffer = query.caseSensitive ? chunk.bytes : chunk.lower
                 var hits: [Hit] = []
                 chunk.bytes.withUnsafeBufferPointer { original in
+                chunk.lower.withUnsafeBufferPointer { lowered in
                 buffer.withUnsafeBufferPointer { text in
                     chunk.starts.withUnsafeBufferPointer { starts in
                         func test(_ i: Int) {
@@ -67,6 +69,18 @@ public final class SearchSession {
                                 start = s + scope.count
                             }
                             let base = max(0, Int(chunk.baseOffsets[i]) - (start - s))
+                            if hasFilter {
+                                let f = chunk.flags[i]
+                                let pkg = f.contains(.package)
+                                guard filter.matches(name: lowered[(s + Int(chunk.baseOffsets[i]))..<e],
+                                                     isFolder: f.contains(.directory) && !pkg, isPackage: pkg,
+                                                     size: chunk.sizes[i], mtime: chunk.mtimes[i], now: query.now) else { return }
+                                if !hasTerms {
+                                    hits.append(Hit(chunk: Int32(ci), index: Int32(i),
+                                                    score: filter.rank(size: chunk.sizes[i], mtime: chunk.mtimes[i]), length: Int32(e - start)))
+                                    return
+                                }
+                            }
                             if let sc = FuzzyMatcher.score(query, text: text, start: start, end: e, baseOffset: base) {
                                 hits.append(Hit(chunk: Int32(ci), index: Int32(i), score: sc, length: Int32(e - start)))
                             }
@@ -79,6 +93,7 @@ public final class SearchSession {
                             scanned.add(chunk.count)
                         }
                     }
+                }
                 }
                 }
                 out.base[ci] = hits

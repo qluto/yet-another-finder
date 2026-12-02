@@ -33,6 +33,10 @@ public struct PastePlan: Sendable, Equatable {
         public let target: String
         /// The existing item at `target` goes to the Trash first.
         public let replaces: Bool
+
+        public init(source: String, target: String, replaces: Bool) {
+            self.source = source; self.target = target; self.replaces = replaces
+        }
     }
 
     public let mode: PasteMode
@@ -278,6 +282,13 @@ public enum FileOperator {
                 case .created(let p):
                     _ = try trash(URL(fileURLWithPath: p))
                 case .moved(let from, let to):
+                    if sameFile(from, to) {
+                        // Only the spelling changed (README.md → Readme.md): the old name "exists".
+                        guard Darwin.rename(to, from) == 0 else {
+                            failures.append(FileOpFailure(path: to, message: String(cString: strerror(errno)))); continue
+                        }
+                        continue
+                    }
                     guard !PastePlan.exists(from) else {
                         failures.append(FileOpFailure(path: to, message: "exists: \(from)")); continue
                     }
@@ -299,6 +310,61 @@ public enum FileOperator {
             }
         }
         return failures
+    }
+
+    // MARK: rename / create (one item, instant: run inline)
+
+    public enum NameProblem: Sendable, Equatable { case empty, containsSlash, reserved }
+
+    /// What is wrong with a proposed file name, if anything.
+    public static func problem(withName name: String) -> NameProblem? {
+        if name.isEmpty { return .empty }
+        if name.contains("/") || name.contains("\0") { return .containsSlash }
+        if name == "." || name == ".." { return .reserved }
+        return nil
+    }
+
+    /// Renames in place. Never replaces another item (RENAME_EXCL); changing only the case or
+    /// the Unicode form of a name is allowed. An unchanged name is a no-op with an empty journal.
+    public static func rename(_ path: String, to newName: String) -> FileOpResult {
+        let folder = (path as NSString).deletingLastPathComponent
+        var result = FileOpResult(journal: FileJournal(mode: .move, destination: folder))
+        let target = (folder == "/" ? "" : folder) + "/" + newName
+        guard target != path else { return result }
+        var rc = renamex_np(path, target, UInt32(RENAME_EXCL))
+        if rc != 0 && errno == EEXIST && sameFile(path, target) { rc = Darwin.rename(path, target) }
+        if rc == 0 {
+            result.journal.records.append(.moved(from: path, to: target))
+        } else {
+            result.failures.append(FileOpFailure(path: path, message: String(cString: strerror(errno))))
+        }
+        return result
+    }
+
+    /// Creates an empty file or a folder. Fails (EEXIST) rather than touching an existing item.
+    public static func create(name: String, in folder: String, directory: Bool) -> FileOpResult {
+        var result = FileOpResult(journal: FileJournal(mode: .copy, destination: folder))
+        let path = (folder == "/" ? "" : folder) + "/" + name
+        var ok: Bool
+        if directory {
+            ok = mkdir(path, 0o777) == 0
+        } else {
+            let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o666)
+            ok = fd >= 0
+            if ok { close(fd) }
+        }
+        if ok {
+            result.journal.records.append(.created(path))
+        } else {
+            result.failures.append(FileOpFailure(path: path, message: String(cString: strerror(errno))))
+        }
+        return result
+    }
+
+    /// Two paths naming the same item (differing only in case / normalization on APFS).
+    static func sameFile(_ a: String, _ b: String) -> Bool {
+        var sa = stat(), sb = stat()
+        return a != b && lstat(a, &sa) == 0 && lstat(b, &sb) == 0 && sa.st_ino == sb.st_ino && sa.st_dev == sb.st_dev
     }
 
     static func device(of path: String) -> dev_t? {

@@ -10,6 +10,8 @@ struct Row: Sendable {
     let display: String
     /// UTF-8 byte ranges of `display` to highlight.
     let highlights: [Range<Int>]
+    /// Shown in the size column instead of a size (jump list: the bookmark letter).
+    var tag: String? = nil
 }
 
 /// Search state touched only on `searchQueue`.
@@ -31,17 +33,32 @@ final class SearchBox: @unchecked Sendable {
 @MainActor
 final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     enum Mode { case normal, search }
+    /// What the text field drives while `mode == .search`: every kind shows its results in the list.
+    enum SearchKind {
+        case recursive  // `/`: everything below this folder, from the index
+        case local      // `f`: this folder's own entries
+        case jump       // `z` / ⌘P: bookmarks, frequent folders, places, volumes
+        case path       // ⇧⌘G: a typed path and its completions
+    }
+    /// One line of text typed into the bottom field; the list stays as it is.
+    enum PromptKind { case rename(FileItem), create, newFolder }
 
     private(set) var currentPath: String
-    private var includeHidden = false
-    private var mode = Mode.normal
-    private var items: [FileItem] = []
-    private var rows: [Row] = []
+    var includeHidden = false
+    var mode = Mode.normal
+    var searchKind = SearchKind.recursive
+    var prompt: PromptKind?
+    var items: [FileItem] = []
+    var rows: [Row] = []
+    var sortOrder = BrowserWindowController.savedListOrder()
+    let places: PlacesStore
+    /// Jump list candidates, gathered when `z` opens it.
+    var jumpRows: [Row] = []
     private var keymap = KeyMap()
     private var backStack: [String] = []
     private var forwardStack: [String] = []
     private var selectionMemory: [String: String] = [:]
-    private var dirSizes: [String: Int64] = [:]
+    var dirSizes: [String: Int64] = [:]
     private var dirSizesComplete = false
     private var scope = ""
     private var showFolderViz = false
@@ -56,7 +73,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private let indexer = IndexManager()
     private let searchQueue = DispatchQueue(label: "yaf.search", qos: .userInteractive)
     private let searchBox = SearchBox()
-    private var query = FuzzyQuery("")
+    var query = FuzzyQuery("")
     private var searchInfo = ""
     private let statsQueue = DispatchQueue(label: "yaf.stats", qos: .userInitiated)
     private var statsGen = 0
@@ -83,16 +100,18 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     enum PasteState {
         case idle
         case confirm(PastePlan)
+        /// `D`: these shelved items go to the Trash once confirmed.
+        case confirmTrash([String])
         case running(PasteMode, CancelToken, FileOpProgress?)
     }
-    private(set) var pasteState = PasteState.idle
+    var pasteState = PasteState.idle
 
     // Views
     let table = KeyTableView()
     private let pathLabel = NSTextField(labelWithString: "")
     private let indexLabel = NSTextField(labelWithString: "")
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let slashLabel = NSTextField(labelWithString: "/")
+    let statusLabel = NSTextField(labelWithString: "")
+    let slashLabel = NSTextField(labelWithString: "/")
     let searchField = NSTextField()
     let preview = PreviewPane() // internal for SelfTest
     private(set) var split: NSSplitView!
@@ -108,9 +127,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         UserDefaults.standard.set(Double(previewWidth.constant), forKey: Self.previewWidthKey)
     }
 
-    init(path: String, select: String? = nil, shelf: ShelfStore = .shared) {
+    init(path: String, select: String? = nil, shelf: ShelfStore = .shared, places: PlacesStore = .shared) {
         currentPath = path
         shelfStore = shelf
+        self.places = places
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -141,7 +161,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             }
         }
         navigate(to: path, select: select, record: false)
+        places.visit(path)
         renderShelf()
+        updateSortIndicators()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -209,6 +231,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         table.copyHandler = { [weak self] in self?.perform(.copyPath) }
         table.undoHandler = { [weak self] in self?.perform(.undo) }
         table.previewController = self
+        table.contextMenuProvider = { [weak self] row in self?.contextMenu(forRow: row) }
+        table.setDraggingSourceOperationMask([.copy, .link, .generic], forLocal: false) // rows drag out to other apps
         preview.textPreview.onForceRender = { [weak self] in self?.perform(.forceRender) }
 
         let scroll = NSScrollView()
@@ -329,7 +353,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
                 }
             }
         }
-        setSearchBarActive(false)
+        configureInputBar()
     }
 
     /// Re-labels everything in place after a language switch (no reload, selection kept).
@@ -342,8 +366,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             }
         }
         table.headerView?.needsDisplay = true
-        setSearchBarActive(mode == .search)
-        if mode == .search {
+        configureInputBar()
+        if mode == .search, searchKind != .recursive {
+            runSearch(keepSelection: true)
+        } else if mode == .search {
             updateStatusForSearch(total: lastSearchStatus.total, elapsed: lastSearchStatus.elapsed,
                                   indexed: lastSearchStatus.indexed, complete: lastSearchStatus.complete)
         } else {
@@ -368,16 +394,34 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         if abs(name.width - w) > 0.5 { name.width = w }
     }
 
-    private func setSearchBarActive(_ active: Bool) {
+    /// Label, placeholder and editability of the bottom field for the current state.
+    func configureInputBar() {
+        let word: String?
+        let placeholder: String
+        if let prompt {
+            switch prompt {
+            case .rename: word = L.inputRename
+            case .create: word = L.inputCreate
+            case .newFolder: word = L.inputNewFolder
+            }
+            placeholder = { if case .create = prompt { return L.createPlaceholder }; return "" }()
+        } else if mode == .search {
+            switch searchKind {
+            case .recursive: word = nil; placeholder = L.searchPlaceholder
+            case .local: word = L.inputFilter; placeholder = L.filterPlaceholder
+            case .jump: word = L.inputJump; placeholder = L.jumpPlaceholder
+            case .path: word = L.inputPath; placeholder = L.pathPlaceholder
+            }
+        } else {
+            word = nil; placeholder = L.keyHints
+        }
+        let active = mode == .search || prompt != nil
         searchField.isEditable = active
         searchField.isSelectable = active
+        slashLabel.stringValue = word ?? "/"
+        slashLabel.font = word == nil ? .monospacedSystemFont(ofSize: 14, weight: .bold) : .systemFont(ofSize: 12, weight: .semibold)
         slashLabel.textColor = active ? Theme.accentInk : .tertiaryLabelColor
-        if !active {
-            searchField.stringValue = ""
-            searchField.placeholderString = L.keyHints
-        } else {
-            searchField.placeholderString = L.searchPlaceholder
-        }
+        searchField.placeholderString = placeholder
     }
 
     // MARK: - Navigation
@@ -414,6 +458,18 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         searchField.stringValue = q
         queryChanged(q)
     }
+    /// Self-test hook: type into whatever the bottom field is doing (search of any kind, or a prompt).
+    func typeForTesting(_ text: String) {
+        searchField.stringValue = text
+        if prompt == nil { queryChanged(text) }
+    }
+    /// Self-test hook: ⏎ in the bottom field.
+    func submitForTesting() { submitInput(openExternally: false) }
+    var rowDisplaysForTesting: [String] { rows.map(\.display) }
+    var rowTagsForTesting: [String?] { rows.map(\.tag) }
+    var inputLabelForTesting: String { slashLabel.stringValue }
+    var inputTextForTesting: String { searchField.stringValue }
+    var selectedRangeForTesting: NSRange? { searchField.currentEditor()?.selectedRange }
 
     /// Shows `folder` (recording history if it's a different one) and selects `name` in it.
     func show(folder: String, select name: String?) {
@@ -422,27 +478,40 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private var selectedRow: Row? {
+    var selectedRow: Row? {
         let r = table.selectedRow
         return r >= 0 && r < rows.count ? rows[r] : nil
     }
 
     func navigate(to path: String, select name: String?, record: Bool = true) {
         if let sel = selectedRow, mode == .normal { selectionMemory[currentPath] = sel.item.name }
-        if record && path != currentPath {
+        if prompt != nil { endPrompt() }
+        let moved = path != currentPath
+        if record && moved {
             backStack.append(currentPath)
             forwardStack.removeAll()
         }
         currentPath = path
+        if moved { places.visit(path) }
         if mode == .search { endSearch(restore: false) }
         showFolderViz = false
-        let (list, err) = DirectoryListing.list(path, includeHidden: includeHidden)
+        // Name order is what the lister returns; any other order skips its (costly) name sort.
+        let byName = sortOrder == ListOrder()
+        let (list, err) = DirectoryListing.list(path, includeHidden: includeHidden, sorted: byName)
         listingStale = false
-        items = list
-        rows = list.map { Row(item: $0, display: $0.name, highlights: []) }
         dirSizes = [:]
         dirSizesComplete = false
         scope = indexer.ensure(for: path, includeHidden: includeHidden)
+        if sortOrder.key == .size, let index = indexer.index, let t = indexer.table,
+           let stats = t.stats(scope: scope, recentLimit: 0) {
+            // Ordering by size needs the folder sizes now (a table lookup), or every folder would
+            // start at the bottom and jump into place a moment later. A table that is one update
+            // behind is close enough to start with; refreshDirSizes below brings the exact sizes.
+            for c in stats.children { dirSizes[c.name] = c.bytes }
+            dirSizesComplete = t.indexID == index.snapshot().indexID
+        }
+        items = byName ? list : sortOrder.sort(list, folderSizes: dirSizes)
+        rows = items.map { Row(item: $0, display: $0.name, highlights: []) }
         table.reloadData()
         let target = name ?? selectionMemory[path]
         let idx = target.flatMap { t in rows.firstIndex { $0.item.name == t } } ?? 0
@@ -458,9 +527,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         }
         updateIndexLabel()
         refreshDirSizes(force: true)
+        if moved { NotificationCenter.default.post(name: Self.didNavigate, object: self) }
     }
+    /// Posted after the window shows a different folder (the app saves the session).
+    static let didNavigate = Notification.Name("YAFDidNavigate")
 
-    private func select(row: Int) {
+    func select(row: Int) {
         guard row >= 0, row < rows.count else {
             table.deselectAll(nil)
             updatePreview()
@@ -496,7 +568,21 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         case .openExternally:
             if let r = selectedRow { NSWorkspace.shared.open(r.item.url) }
         case .quickLook: toggleQuickLook()
-        case .beginSearch: beginSearch()
+        case .beginSearch: beginSearch(.recursive)
+        case .filter: beginSearch(.local)
+        case .jump: beginSearch(.jump)
+        case .goToPath: beginSearch(.path)
+        case .rename: beginRename()
+        case .create: beginPrompt(.create)
+        case .newFolder: beginPrompt(.newFolder)
+        case .duplicate: duplicateSelected()
+        case .sort(let key): applySort(sortOrder.choosing(key))
+        case .setMark(let c): setMark(c)
+        case .jumpMark(let c): jumpToMark(c)
+        case .trashShelf: beginTrashShelf()
+        case .newWindow: NSApp.sendAction(#selector(AppDelegate.newWindow(_:)), to: nil, from: self)
+        case .closeWindow: window?.performClose(nil)
+        case .zoomTiles(let d): if case .tiles = preview.content { preview.tileGrid.zoom(by: d) }
         case .toggleHidden:
             includeHidden.toggle()
             let sel = selectedRow?.item.name
@@ -547,7 +633,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             statusLabel.stringValue = L.shelfCleared
         case .paste(let m): beginPaste(m)
         case .undo: undoLastPaste()
-        case .trash: trashSelected()
+        case .trash(let n): trashSelected(count: n)
         case .toggleVizMode:
             guard let target = vizTarget() else { return }
             // overview → size → tiles (tiles only if the folder has photos/videos) → overview …
@@ -559,9 +645,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func clamp(_ r: Int) -> Int { rows.isEmpty ? -1 : min(max(r, 0), rows.count - 1) }
+    func clamp(_ r: Int) -> Int { rows.isEmpty ? -1 : min(max(r, 0), rows.count - 1) }
 
-    private func activateSelection(openFiles: Bool) {
+    func activateSelection(openFiles: Bool) {
         guard let r = selectedRow else { return }
         let it = r.item
         if it.isDirectory && !it.isPackage {
@@ -602,25 +688,45 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Search
 
-    private func beginSearch() {
+    func beginSearch(_ kind: SearchKind) {
+        if prompt != nil { endPrompt() }
         if mode == .search {
-            window?.makeFirstResponder(searchField)
-            return
+            if kind == searchKind { window?.makeFirstResponder(searchField); return }
+            endSearch(restore: true) // switching, e.g. from `/` results to `z`
         }
         mode = .search
-        setSearchBarActive(true)
+        searchKind = kind
+        searchField.stringValue = ""
+        configureInputBar()
         window?.makeFirstResponder(searchField)
         query = FuzzyQuery("")
         searchInfo = ""
-        updateStatusForSearch(total: nil, elapsed: nil)
+        switch kind {
+        case .recursive:
+            updateStatusForSearch(total: nil, elapsed: nil)
+        case .local:
+            runSearch()
+        case .jump:
+            jumpRows = gatherJumpRows()
+            runSearch()
+        case .path:
+            // Start from where we are, ready to be edited or extended.
+            let here = (currentPath as NSString).abbreviatingWithTildeInPath
+            searchField.stringValue = here.hasSuffix("/") ? here : here + "/"
+            searchField.currentEditor()?.selectedRange = NSRange(location: (searchField.stringValue as NSString).length, length: 0)
+            runSearch()
+        }
     }
 
-    private func endSearch(restore: Bool) {
+    func endSearch(restore: Bool) {
         guard mode == .search else { return }
         mode = .normal
+        searchKind = .recursive
+        jumpRows = []
         searchBox.latest.add(1, ordering: .relaxed)
         let selected = selectedRow?.item
-        setSearchBarActive(false)
+        searchField.stringValue = ""
+        configureInputBar()
         window?.makeFirstResponder(table)
         guard restore else { return }
         rows = items.map { Row(item: $0, display: $0.name, highlights: []) }
@@ -632,15 +738,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         if listingStale { reloadListingIfChanged() } // changed while the search was open
     }
 
-    private func queryChanged(_ text: String) {
+    func queryChanged(_ text: String) {
         query = FuzzyQuery(text)
         runSearch()
     }
 
     /// - Parameter keepSelection: the index changed underneath (walk progress or a file change):
     ///   stay on the user's pick instead of jumping to the best hit.
-    private func runSearch(keepSelection: Bool = false) {
+    func runSearch(keepSelection: Bool = false) {
         guard mode == .search else { return }
+        if searchKind != .recursive { runListSearch(keepSelection: keepSelection); return }
         if query.isEmpty {
             searchBox.latest.add(1, ordering: .relaxed)
             rows = items.map { Row(item: $0, display: $0.name, highlights: []) }
@@ -690,7 +797,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private var lastSearchStatus: (total: Int?, elapsed: Double?, indexed: Int, complete: Bool) = (nil, nil, 0, true)
 
-    private func updateStatusForSearch(total: Int?, elapsed: Double?, indexed: Int = 0, complete: Bool = true) {
+    func updateStatusForSearch(total: Int?, elapsed: Double?, indexed: Int = 0, complete: Bool = true) {
         lastSearchStatus = (total, elapsed, indexed, complete)
         guard let total, let elapsed else {
             statusLabel.stringValue = L.searchHints
@@ -704,7 +811,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private func indexProgressed() {
         updateIndexLabel()
-        if mode == .search && !query.isEmpty { runSearch(keepSelection: true) }
+        if mode == .search && searchKind == .recursive && !query.isEmpty { runSearch(keepSelection: true) }
         refreshDirSizes(force: false)
         if case .directory = preview.content { refreshViz(force: false) }
         if case .overview = preview.content { refreshViz(force: false) }
@@ -745,6 +852,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
                     guard let self, self.currentPath == path else { return }
                     self.dirSizes = sizes
                     self.dirSizesComplete = snap.complete
+                    if self.sortOrder.key == .size { self.resortItems() }
                     let col = self.table.column(withIdentifier: .init("size"))
                     if col >= 0 { self.table.reloadData(forRowIndexes: IndexSet(0..<self.rows.count), columnIndexes: [col]) }
                 }
@@ -935,7 +1043,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             preview.show(.file(r.item.url))
         }
         if window?.firstResponder !== table && window?.firstResponder !== searchField.currentEditor() {
-            window?.makeFirstResponder(mode == .search ? searchField : table)
+            window?.makeFirstResponder(mode == .search || prompt != nil ? searchField : table)
         }
     }
 
@@ -970,6 +1078,20 @@ extension BrowserWindowController: NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { AccentRowView() }
 
+    /// Rows can be dragged to other apps (and onto the shelf at the bottom).
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
+        row < rows.count ? rows[row].item.url as NSURL : nil
+    }
+
+    /// Clicking a column header sorts by it (again = reverse), like `sn` / `ss` / `sm`.
+    func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        switch tableColumn.identifier.rawValue {
+        case "name": perform(.sort(.name))
+        case "size": perform(.sort(.size))
+        default: perform(.sort(.modified))
+        }
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let col = tableColumn, row < rows.count else { return nil }
         let r = rows[row]
@@ -980,11 +1102,17 @@ extension BrowserWindowController: NSTableViewDataSource, NSTableViewDelegate {
             return cell
         case "size":
             let cell = TextCell.make(tableView, id: "sizeCell", alignment: .right)
-            if r.item.isDirectory && !r.item.isPackage {
-                if mode == .normal, let b = dirSizes[r.item.name] {
+            // Folder sizes are known for the entries of the folder on screen only.
+            let listing = mode == .normal || searchKind == .local
+            if let tag = r.tag {
+                cell.set(tag, color: Theme.accentInk)
+            } else if searchKind == .jump && mode == .search {
+                cell.set("", color: .tertiaryLabelColor)
+            } else if r.item.isDirectory && !r.item.isPackage {
+                if listing, let b = dirSizes[r.item.name] {
                     cell.set(Fmt.bytes(b), color: dirSizesComplete ? .secondaryLabelColor : .tertiaryLabelColor)
                 } else {
-                    cell.set(mode == .normal && !dirSizesComplete ? "…" : "—", color: .tertiaryLabelColor)
+                    cell.set(listing && !dirSizesComplete ? "…" : "—", color: .tertiaryLabelColor)
                 }
             } else {
                 cell.set(Fmt.bytes(r.item.size), color: .secondaryLabelColor)
@@ -1008,24 +1136,51 @@ extension BrowserWindowController: NSTextFieldDelegate {
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        if prompt != nil {
+            // A plain line of text: only ⏎ and esc are ours; arrows move the insertion point.
+            switch sel {
+            case #selector(NSResponder.insertNewline(_:)): submitInput(openExternally: false); return true
+            case #selector(NSResponder.cancelOperation(_:)): endPrompt(); return true
+            case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)): return true
+            default: return false
+            }
+        }
         switch sel {
         case #selector(NSResponder.moveDown(_:)): perform(.move(1)); return true
         case #selector(NSResponder.moveUp(_:)): perform(.move(-1)); return true
         case #selector(NSResponder.scrollPageDown(_:)), #selector(NSResponder.pageDown(_:)): perform(.page(1)); return true
         case #selector(NSResponder.scrollPageUp(_:)), #selector(NSResponder.pageUp(_:)): perform(.page(-1)); return true
         case #selector(NSResponder.insertNewline(_:)):
-            if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
-                perform(.openExternally)
-            } else {
-                activateSelection(openFiles: false)
-            }
+            submitInput(openExternally: NSApp.currentEvent?.modifierFlags.contains(.command) == true)
             return true
         case #selector(NSResponder.cancelOperation(_:)): endSearch(restore: true); return true
         case #selector(NSResponder.insertTab(_:)):
-            window?.makeFirstResponder(table) // keep results, drive them with j/k
+            if searchKind == .path {
+                completePath()
+            } else {
+                window?.makeFirstResponder(table) // keep results, drive them with j/k
+            }
             return true
         default: return false
         }
+    }
+
+    /// ⏎ in the bottom field.
+    func submitInput(openExternally: Bool) {
+        if prompt != nil { commitPrompt(); return }
+        guard mode == .search else { return }
+        if openExternally {
+            perform(.openExternally)
+        } else if searchKind == .path {
+            commitPath()
+        } else {
+            activateSelection(openFiles: false)
+        }
+    }
+
+    /// The field lost focus (a click in the list) in the middle of a rename / new item: give up on it.
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if prompt != nil { endPrompt(refocus: false) }
     }
 }
 
@@ -1080,6 +1235,9 @@ extension BrowserWindowController {
         switch pasteState {
         case .idle: prompt = dropHover ? .drop : nil
         case .confirm(let plan): prompt = confirmPrompt(plan)
+        case .confirmTrash(let paths):
+            let size = shelfStore.measure.map { Fmt.bytes($0.bytes) } ?? L.measuring
+            prompt = .confirm(headline: L.trashShelfHeadline(paths.count), details: [(size, false)], keys: L.confirmKeysPlain)
         case .running(let m, _, let p):
             let total = shelfStore.measure?.bytes ?? 0
             let done = p?.itemsDone ?? 0, items = p?.itemsTotal ?? 0
@@ -1181,6 +1339,14 @@ extension BrowserWindowController {
                 runPaste(plan, c == "R" ? .replace : .skip)
             }
             return true
+        case .confirmTrash(let paths):
+            if key.special == .escape {
+                pasteState = .idle; renderShelf()
+            } else if key.special == .enter {
+                pasteState = .idle; renderShelf()
+                trash(paths: paths, selectAfter: nil)
+            }
+            return true
         }
     }
 
@@ -1230,28 +1396,37 @@ extension BrowserWindowController {
         statusLabel.stringValue = msg
     }
 
-    /// ⌘⌫ / dd: the item under the cursor goes to the Trash (no prompt, like Finder; u restores it).
-    func trashSelected() {
-        guard let r = selectedRow else { return }
-        guard case .idle = pasteState, !shelfStore.busy else { statusLabel.stringValue = L.busy; return }
+    /// ⌘⌫ / dd / 3dd: rows from the cursor go to the Trash (no prompt, like Finder; u restores them).
+    func trashSelected(count: Int = 1) {
         let i = table.selectedRow
-        let neighbor = (i + 1 < rows.count ? rows[i + 1] : i > 0 ? rows[i - 1] : nil)?.item.name
-        let path = r.item.path, folder = (path as NSString).deletingLastPathComponent
+        guard i >= 0, i < rows.count else { return }
+        let end = min(i + max(count, 1), rows.count)
+        let neighbor = (end < rows.count ? rows[end] : i > 0 ? rows[i - 1] : nil)?.item.name
+        trash(paths: rows[i..<end].map(\.item.path), selectAfter: neighbor)
+    }
+
+    func trash(paths: [String], selectAfter neighbor: String?) {
+        guard !paths.isEmpty else { return }
+        guard case .idle = pasteState, !shelfStore.busy else { statusLabel.stringValue = L.busy; return }
+        let folder = (paths[0] as NSString).deletingLastPathComponent
+        let firstName = (paths[0] as NSString).lastPathComponent
         shelfStore.busy = true
         let trash = shelfStore.trash
         let store = shelfStore
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = FileOperator.trash([path], in: folder, trash: trash)
+            let result = FileOperator.trash(paths, in: folder, trash: trash)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     let folders = store.finishTrash(result, sender: self ?? store)
                     guard let self else { return }
                     self.filesChanged(folders, select: neighbor)
+                    let done = result.journal.records.count
+                    var msg = paths.count == 1 ? L.trashed(firstName) : L.trashedMany(done)
                     if let f = result.failures.first {
-                        self.statusLabel.stringValue = L.trashFailed(r.item.name, f.message)
-                    } else {
-                        self.statusLabel.stringValue = L.trashed(r.item.name)
+                        msg = paths.count == 1 ? L.trashFailed(firstName, f.message)
+                            : msg + L.failed(result.failures.count, "\((f.path as NSString).lastPathComponent): \(f.message)")
                     }
+                    self.statusLabel.stringValue = msg
                 }
             }
         }
@@ -1277,6 +1452,10 @@ extension BrowserWindowController {
                     }.first : nil
                     self.filesChanged(folders, select: back)
                     var msg = restored > 0 ? L.restoredFromTrash(restored) : L.undone(j.mode, j.targets.count)
+                    if j.records.count == 1, case .moved(let from, let to) = j.records[0],
+                       (from as NSString).deletingLastPathComponent == (to as NSString).deletingLastPathComponent {
+                        msg = L.renameUndone((from as NSString).lastPathComponent)
+                    }
                     if let f = failures.first {
                         msg += L.failed(failures.count, "\((f.path as NSString).lastPathComponent): \(f.message)")
                     }
@@ -1291,14 +1470,24 @@ extension BrowserWindowController {
     func reloadListingIfChanged() {
         guard mode == .normal, case .idle = pasteState else { listingStale = true; return }
         listingStale = false
-        let (list, err) = DirectoryListing.list(currentPath, includeHidden: includeHidden)
+        let byName = sortOrder == ListOrder()
+        let (raw, err) = DirectoryListing.list(currentPath, includeHidden: includeHidden, sorted: byName)
+        let list = byName ? raw : sortOrder.sort(raw, folderSizes: dirSizes)
         guard err == 0, list != items else { return }
+        replaceItems(list)
+        statusLabel.stringValue = L.items(items.count)
+        refreshDirSizes(force: false)
+    }
+
+    /// Shows `list` as the folder's rows, keeping the cursor on the same item (or its old
+    /// position). The preview is left alone unless the item under the cursor changed.
+    private func replaceItems(_ list: [FileItem]) {
         let old = selectedRow?.item
         let oldRow = table.selectedRow
         items = list
         rows = list.map { Row(item: $0, display: $0.name, highlights: []) }
-        // reloadData drops the selection when the row count changes; put the cursor back on the
-        // same item (or its old position) without the preview reacting to the interim states.
+        // reloadData drops the selection when the row count changes; restore it without the
+        // preview reacting to the interim states.
         reloadingListing = true
         table.reloadData()
         let row = old.flatMap { o in rows.firstIndex { $0.item.name == o.name } } ?? min(max(oldRow, 0), rows.count - 1)
@@ -1309,11 +1498,19 @@ extension BrowserWindowController {
             table.deselectAll(nil)
         }
         reloadingListing = false
-        statusLabel.stringValue = L.items(items.count)
-        // Same item under the cursor: leave the preview alone. Otherwise (it changed, was
-        // replaced, or the cursor moved to a neighbour) show the new one.
         if selectedRow?.item != old { updatePreview() }
-        refreshDirSizes(force: false)
+    }
+
+    /// The sort order or the folder sizes it depends on changed: reorder in place.
+    func resortItems() {
+        let sorted = sortOrder.sort(items, folderSizes: dirSizes)
+        guard sorted != items else { return }
+        if mode == .normal {
+            replaceItems(sorted)
+        } else {
+            items = sorted // shown again when the search ends
+            if searchKind == .local { runSearch(keepSelection: true) }
+        }
     }
 
     /// Something changed on disk under these folders: refresh the listing and re-index if affected.

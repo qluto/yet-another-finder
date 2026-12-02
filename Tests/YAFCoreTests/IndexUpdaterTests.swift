@@ -278,7 +278,7 @@ import Testing
         defer { try? FileManager.default.removeItem(atPath: root) }
         let got = Mutex<[FSEventWatcher.Event]>([])
         let q = DispatchQueue(label: "test.fsevents")
-        let w = try #require(FSEventWatcher(root: root, latency: 0.05, queue: q) { evs in got.withLock { $0 += evs } })
+        let w = try #require(FSEventWatcher(root: root, latency: 0.05, queue: q) { batch in got.withLock { $0 += batch.events } })
         defer { w.stop() }
         Thread.sleep(forTimeInterval: 0.3) // the stream only reports changes after it started
         try Data("y".utf8).write(to: URL(fileURLWithPath: root + "/a/b/new.txt"))

@@ -97,6 +97,20 @@ final class ShelfStore {
         }
         let gone = Set(shelf.paths.filter { p in trashed.contains { p == $0 || p.hasPrefix($0 + "/") } })
         if !gone.isEmpty { update { $0.remove(paths: gone) } }
+        // Rows trashed from search results can live in several folders.
+        let folders = Set(trashed.map { ($0 as NSString).deletingLastPathComponent }).union([result.journal.destination])
+        Self.announce(folders: folders, from: sender)
+        becameIdle()
+        return folders
+    }
+
+    /// Bookkeeping after a rename, a new file/folder or a duplicate: undoable, and the shelf
+    /// follows a renamed item.
+    @discardableResult
+    func finishEdit(_ result: FileOpResult, sender: AnyObject) -> Set<String> {
+        pushUndo(result.journal)
+        let moves = result.journal.moves
+        if !moves.isEmpty { update { $0.relocate(moves) } }
         let folders: Set<String> = [result.journal.destination]
         Self.announce(folders: folders, from: sender)
         becameIdle()

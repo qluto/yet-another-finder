@@ -156,6 +156,13 @@ public final class FileIndex: Sendable {
         state.withLock { $0.chunks = chunks; $0.entryCount = n; $0.generation = gen }
     }
 
+    /// Fills an empty index from saved chunks in one step and completes it ("a walk that took
+    /// `elapsed`"): readers see either nothing or all of it.
+    func adopt(chunks: [IndexChunk], elapsed: Double) {
+        let n = chunks.reduce(0) { $0 + $1.count }
+        state.withLock { $0.chunks = chunks; $0.entryCount = n; $0.complete = true; $0.elapsed = elapsed }
+    }
+
     func markComplete(elapsed: Double) {
         state.withLock { $0.complete = true; $0.elapsed = elapsed }
     }

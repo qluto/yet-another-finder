@@ -23,8 +23,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Launched to handle yaf:// URLs (the `yaf` command): those open their own windows.
         let isDefaultLaunch = notification.userInfo?["NSApplicationLaunchIsDefaultLaunchKey"] as? Bool ?? true
         if isDefaultLaunch && controllers.isEmpty {
-            openWindow(at: NSHomeDirectory())
+            // Pick up where the last session left off: the folders its windows were showing.
+            let saved = (UserDefaults.standard.stringArray(forKey: Self.sessionKey) ?? []).filter { path in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+            }
+            for path in saved.isEmpty ? [NSHomeDirectory()] : Array(saved.prefix(8)) { openWindow(at: path) }
         }
+        NotificationCenter.default.addObserver(forName: BrowserWindowController.didNavigate, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveSession() }
+        }
+    }
+
+    static let sessionKey = "YAFSession"
+
+    /// Remembers the folders on screen. Closing the last window quits the app, so an empty
+    /// list is never written: the last window's folder is what the next launch restores.
+    private func saveSession() {
+        let paths = controllers.filter { $0.window?.isVisible == true }.map(\.currentPath)
+        if !paths.isEmpty { UserDefaults.standard.set(paths, forKey: Self.sessionKey) }
     }
 
     /// `yaf <path>` → yaf://open|reveal?path=… (works whether or not YAF was already running).
@@ -50,17 +67,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    /// Save the indexes that changed, so the next launch loads them instead of walking again.
+    func applicationWillTerminate(_ notification: Notification) {
+        IndexPool.shared.flush()
+    }
+
     @objc func newWindow(_ sender: Any?) {
         openWindow(at: controllers.last?.currentPath ?? NSHomeDirectory())
     }
 
     private func openWindow(at path: String, select: String? = nil) {
         let c = BrowserWindowController(path: path, select: select)
+        // Every window restores the same saved frame: step each one after the first down and right.
+        if let front = controllers.last?.window, let w = c.window {
+            w.setFrameTopLeftPoint(w.cascadeTopLeft(from: NSPoint(x: front.frame.minX, y: front.frame.maxY)))
+        }
         controllers.append(c)
         c.showWindow(nil)
+        saveSession()
         // Forget closed windows so they are neither reused nor kept alive.
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: c.window, queue: .main) { [weak self, weak c] _ in
-            MainActor.assumeIsolated { self?.controllers.removeAll { $0 === c } }
+            MainActor.assumeIsolated {
+                self?.controllers.removeAll { $0 === c }
+                self?.saveSession()
+            }
         }
     }
 

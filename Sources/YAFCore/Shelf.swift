@@ -57,8 +57,16 @@ public struct Shelf: Sendable, Equatable {
     public mutating func clear() { items.removeAll() }
 
     /// After a move (or its undo) the shelf keeps pointing at the same files.
+    /// A moved or renamed folder takes the shelved items inside it along.
     public mutating func relocate(_ map: [String: String]) {
-        for i in items.indices { if let to = map[items[i].path] { items[i].path = to } }
+        for i in items.indices {
+            let p = items[i].path
+            if let to = map[p] {
+                items[i].path = to
+            } else if let (from, to) = map.first(where: { p.hasPrefix($0.key + "/") }) {
+                items[i].path = to + p.dropFirst(from.count)
+            }
+        }
     }
 
     /// Where the items came from, most common folder first.

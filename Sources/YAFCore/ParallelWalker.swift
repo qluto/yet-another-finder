@@ -20,6 +20,26 @@ public struct WalkOptions: Sendable {
         self.packageExtensions = packageExtensions
         self.threads = max(1, threads)
     }
+
+    /// UserDefaults key: folder names the walk never descends into (string array). Absent = the
+    /// built-in list. `defaults write dev.qluto.yaf YAFPrunedNames -array node_modules .git target`
+    public static let prunedNamesDefaultsKey = "YAFPrunedNames"
+
+    /// Options as the user configured them.
+    public static func configured(includeHidden: Bool, defaults: UserDefaults = .standard) -> WalkOptions {
+        var o = WalkOptions(includeHidden: includeHidden)
+        if let names = defaults.stringArray(forKey: prunedNamesDefaultsKey) {
+            o.prunedNames = Set(names.filter { !$0.isEmpty && !$0.contains("/") })
+        }
+        return o
+    }
+
+    /// Identifies what a walk with these options indexes (not how fast it runs): two indexes of
+    /// the same root are interchangeable iff their keys are equal.
+    public var key: String {
+        "h\(includeHidden ? 1 : 0)|" + prunedNames.sorted().joined(separator: "/") + "|"
+            + Set(packageExtensions.map { $0.lowercased() }).sorted().joined(separator: "/")
+    }
 }
 
 /// Cancellation token shared between the UI and walker threads.

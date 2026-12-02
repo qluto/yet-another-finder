@@ -8,6 +8,13 @@ import YAFCore
 @MainActor
 enum SelfTest {
     static func runIfRequested() {
+        if CommandLine.arguments.contains("--selftest-nav") { exit(navTiming() ? 0 : 1) }
+        if CommandLine.arguments.contains("--selftest-edit") {
+            exit(edit() ? 0 : 1)
+        }
+        if CommandLine.arguments.contains("--selftest-indexpool") {
+            exit(indexPool() ? 0 : 1)
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-overview"), CommandLine.arguments.count > i + 1 {
             exit(overview(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
         }
@@ -814,7 +821,7 @@ enum SelfTest {
             try FileManager.default.moveItem(at: url, to: to)
             return to
         }
-        c.perform(.trash)
+        c.perform(.trash(1))
         let t5 = wait { !c.rowNamesForTesting.contains("a.txt") }
         spin(1.0) // the echo
         report("own trash updates list and index in place", t5 != nil && c.indexForTesting === index, ms(t5))
@@ -997,7 +1004,7 @@ enum SelfTest {
         // ⌘⌫ / dd: trash the item under the cursor (our fake Trash), u brings it back
         c.navigate(to: root + "/a", select: "zzz.txt")
         let before = ls("a")
-        c.perform(.trash); waitIdle()
+        c.perform(.trash(1)); waitIdle()
         report("⌘⌫ trashes the cursor item", !exists("a/zzz.txt") && ls(".trash").contains { $0.hasSuffix("-zzz.txt") }, "a=\(ls("a"))")
         report("trashed item leaves the shelf", !store.shelf.contains(root + "/a/zzz.txt") && store.shelf.count == 2, "\(store.shelf.count)")
         report("cursor moves to a neighbor", c.selectedName == before.filter { $0 != "zzz.txt" }.last, c.selectedName ?? "nil")

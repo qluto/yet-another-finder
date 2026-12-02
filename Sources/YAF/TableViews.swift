@@ -10,6 +10,12 @@ final class KeyTableView: NSTableView {
     var copyHandler: (() -> Void)?
     weak var previewController: BrowserWindowController?
 
+    /// Right-click: the controller builds the menu for the row under the pointer (-1 = empty space).
+    var contextMenuProvider: ((Int) -> NSMenu?)?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        contextMenuProvider?(row(at: convert(event.locationInWindow, from: nil))) ?? super.menu(for: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         if keyHandler?(event) == true { return }
         super.keyDown(with: event)
@@ -75,6 +81,7 @@ enum KeyTranslation {
         case 121: .pageDown
         case 115: .home
         case 119: .end
+        case 120: .f2
         default: nil
         }
         if let special { return KeyPress(special: special, mods) }

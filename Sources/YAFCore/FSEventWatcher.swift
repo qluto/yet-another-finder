@@ -15,6 +15,19 @@ public final class FSEventWatcher: @unchecked Sendable {
         public var rootChanged: Bool
     }
 
+    /// One callback's worth of events.
+    public struct Batch: Sendable {
+        public var events: [Event]
+        /// Highest event id in this callback: once these events are applied, a later stream can
+        /// resume from here (`sinceWhen`) without missing anything.
+        public var lastEventId: UInt64
+        /// The replay of past events (a stream started with `sinceWhen`) is complete.
+        public var historyDone: Bool
+    }
+
+    /// The id a stream started now would begin after (capture it before reading the disk).
+    public static var currentEventId: UInt64 { FSEventsGetCurrentEventId() }
+
     public let root: String
     private let realRoot: String
     private var stream: FSEventStreamRef?
@@ -23,14 +36,17 @@ public final class FSEventWatcher: @unchecked Sendable {
     /// released on the stream's serial queue after invalidation, behind any callback in flight.
     private final class Box {
         let realRoot: String
-        let handler: @Sendable ([Event]) -> Void
-        init(realRoot: String, handler: @escaping @Sendable ([Event]) -> Void) { self.realRoot = realRoot; self.handler = handler }
+        let handler: @Sendable (Batch) -> Void
+        init(realRoot: String, handler: @escaping @Sendable (Batch) -> Void) { self.realRoot = realRoot; self.handler = handler }
     }
     private let box: Unmanaged<Box>
 
     /// Starts watching. `handler` runs on `queue` with each coalesced batch (`latency` seconds).
-    public init?(root: String, latency: Double = 0.3, queue: DispatchQueue,
-                 handler: @escaping @Sendable ([Event]) -> Void) {
+    /// - Parameter sinceWhen: nil = from now. An event id saved earlier first replays everything
+    ///   that changed under `root` since then (the volume keeps that history), ending with a
+    ///   batch whose `historyDone` is set.
+    public init?(root: String, latency: Double = 0.3, sinceWhen: UInt64? = nil, queue: DispatchQueue,
+                 handler: @escaping @Sendable (Batch) -> Void) {
         self.root = root
         var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
         guard let real = realpath(root, &buf) else { return nil }
@@ -40,7 +56,7 @@ public final class FSEventWatcher: @unchecked Sendable {
         var ctx = FSEventStreamContext(version: 0, info: box.toOpaque(), retain: nil, release: nil, copyDescription: nil)
         let flags = UInt32(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot)
         guard let s = FSEventStreamCreate(nil, Self.callback, &ctx, [realRoot] as CFArray,
-                                          FSEventStreamEventId(kFSEventStreamEventIdSinceNow), latency, flags) else {
+                                          sinceWhen ?? FSEventStreamEventId(kFSEventStreamEventIdSinceNow), latency, flags) else {
             box.release()
             return nil
         }
@@ -62,13 +78,22 @@ public final class FSEventWatcher: @unchecked Sendable {
 
     deinit { stop() }
 
-    private static let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+    private static let callback: FSEventStreamCallback = { _, info, count, paths, flags, ids in
         guard let info else { return }
         let box = Unmanaged<Box>.fromOpaque(info).takeUnretainedValue()
         let list = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
         var events: [Event] = []
+        var lastId: UInt64 = 0
+        var historyDone = false
         for i in 0..<min(count, list.count) {
             let f = Int(flags[i])
+            lastId = max(lastId, ids[i])
+            // Marker after the replayed history, not a change.
+            if f & kFSEventStreamEventFlagHistoryDone != 0 { historyDone = true; continue }
+            // Ids started over: the id we resumed from means nothing now, anything may have changed.
+            if f & kFSEventStreamEventFlagEventIdsWrapped != 0 {
+                events.append(Event(relPath: "", mustScanSubdirs: true, rootChanged: false)); continue
+            }
             let rootChanged = f & kFSEventStreamEventFlagRootChanged != 0
             let dropped = f & (kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped) != 0
             let scan = f & kFSEventStreamEventFlagMustScanSubDirs != 0 || dropped
@@ -80,7 +105,9 @@ public final class FSEventWatcher: @unchecked Sendable {
             }
             events.append(Event(relPath: rel, mustScanSubdirs: scan, rootChanged: false))
         }
-        if !events.isEmpty { box.handler(events) }
+        if !events.isEmpty || historyDone {
+            box.handler(Batch(events: events, lastEventId: lastId, historyDone: historyDone))
+        }
     }
 
     static func relative(_ path: String, to realRoot: String) -> String? {

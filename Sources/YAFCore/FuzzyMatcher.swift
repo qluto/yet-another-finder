@@ -11,13 +11,25 @@ public struct FuzzyQuery: Sendable, Equatable {
     let terms: [Term]
     public let caseSensitive: Bool
     public let raw: String
+    /// `ext:` / `kind:` / size / age conditions found among the words.
+    public let filter: QueryFilter
+    /// Reference time for `new:` / `old:` (seconds since 1970).
+    public let now: Int64
 
-    public init(_ text: String) {
+    public init(_ text: String, now: Date = Date()) {
         raw = text
+        self.now = Int64(now.timeIntervalSince1970)
         let nfc = text.precomposedStringWithCanonicalMapping
-        let sensitive = nfc.unicodeScalars.contains { $0.isASCII && $0.properties.isUppercase }
+        var filter = QueryFilter()
+        var words: [Substring] = []
+        for word in nfc.split(whereSeparator: { $0 == " " || $0 == "\u{3000}" }) {
+            if filter.consume(word) == .notAFilter { words.append(word) }
+        }
+        self.filter = filter
+        // Smart case looks at the search words only: `>10MB` must not make the query case-sensitive.
+        let sensitive = words.contains { $0.unicodeScalars.contains { $0.isASCII && $0.properties.isUppercase } }
         caseSensitive = sensitive
-        terms = nfc.split(whereSeparator: { $0 == " " || $0 == "\u{3000}" }).map { word in
+        terms = words.map { word in
             Term(units: word.unicodeScalars.map { scalar in
                 var bytes = Array(String(scalar).utf8)
                 if !sensitive && bytes.count == 1 && bytes[0] >= 65 && bytes[0] <= 90 { bytes[0] |= 0x20 }
@@ -26,12 +38,17 @@ public struct FuzzyQuery: Sendable, Equatable {
         }
     }
 
-    public var isEmpty: Bool { terms.isEmpty }
+    /// Nothing to search for: no words and no filters.
+    public var isEmpty: Bool { terms.isEmpty && filter.isEmpty }
+    /// Only filters: results are ranked by `QueryFilter.rank` instead of a match score.
+    public var hasTerms: Bool { !terms.isEmpty }
 
     /// True when every match of `self` is also a match of `previous`, so results can be refined
     /// instead of recomputed (typing more characters only ever narrows an AND of subsequences).
+    /// Filters must be unchanged: `<1` → `<10` or `ext:m` → `ext:md` can match more, not less.
     public func refines(_ previous: FuzzyQuery) -> Bool {
         !previous.isEmpty && raw.hasPrefix(previous.raw) && (caseSensitive || !previous.caseSensitive)
+            && filter == previous.filter
     }
 }
 

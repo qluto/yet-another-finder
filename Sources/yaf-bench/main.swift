@@ -21,6 +21,42 @@ if let i = CommandLine.arguments.firstIndex(of: "--find-tile-folders") {
     }
     exit(0)
 }
+if let i = CommandLine.arguments.firstIndex(of: "--store"), CommandLine.arguments.count > i + 1 {
+    // yaf-bench --store <dir>: walk vs. save / load of the saved index (written to a temp folder, removed afterwards).
+    let root = (CommandLine.arguments[i + 1] as NSString).expandingTildeInPath
+    let opts = WalkOptions()
+    func secs(_ body: () -> Void) -> Double {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        body()
+        return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
+    }
+    let index = FileIndex(root: root)
+    let walk = min(secs { ParallelWalker.walk(index: FileIndex(root: root), options: opts) },
+                   secs { ParallelWalker.walk(index: index, options: opts) })
+    let snap = index.snapshot()
+    let n = snap.entryCount
+    let store = IndexStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent("yaf-bench-store-\(UUID().uuidString)"), minEntries: 0)
+    defer { try? FileManager.default.removeItem(at: store.directory) }
+    var saved = false
+    let save = (0..<3).map { _ in secs { saved = store.save(snap, root: root, options: opts, lastEventId: FSEventWatcher.currentEventId) } }.min()!
+    guard saved else { print("not saved (no FSEvents history on this volume?)"); exit(1) }
+    let url = store.fileURL(root: root, optionsKey: opts.key)
+    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+    var loadedCount = 0
+    let load = (0..<3).map { _ in secs { loadedCount = store.load(root: root, options: opts)?.header.entryCount ?? -1 } }.min()!
+    let catalog = secs { _ = store.catalog() }
+    let restored = FileIndex(root: root)
+    _ = store.restore(into: restored, options: opts)
+    let updater = secs { _ = IndexUpdater(index: restored, options: opts) }
+    let table = secs { _ = FolderTable.build(restored.snapshot()) }
+    print("root: \(root)  entries: \(n)  chunks: \(snap.chunks.count)")
+    print(String(format: "walk            %8.1f ms  %9.0f entries/s", walk * 1000, Double(n) / walk))
+    print(String(format: "save            %8.1f ms  %9.0f entries/s  file %.1f MB (%.0f bytes/entry)", save * 1000, Double(n) / save, Double(size) / 1e6, Double(size) / Double(max(n, 1))))
+    print(String(format: "load            %8.1f ms  %9.0f entries/s  (%d entries, %.1fx faster than the walk)", load * 1000, Double(n) / load, loadedCount, walk / load))
+    print(String(format: "catalog (header) %7.2f ms", catalog * 1000))
+    print(String(format: "after load, in the background: updater setup %.0f ms, folder table %.0f ms", updater * 1000, table * 1000))
+    exit(loadedCount == n ? 0 : 1)
+}
 if let i = CommandLine.arguments.firstIndex(of: "--thumbs") {
     ThumbBench.run(workdir: CommandLine.arguments[i + 1])
     exit(0)

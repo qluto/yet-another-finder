@@ -24,9 +24,11 @@ public struct FileItem: Sendable, Hashable {
 
 public enum DirectoryListing {
     /// Lists one directory, folders first, Finder-style natural ordering.
+    /// - Parameter sorted: false leaves the entries in directory order, for a caller that orders
+    ///   them by something else anyway (comparing names is the expensive part of a big listing).
     public static func list(_ path: String, includeHidden: Bool,
                             packageExtensions: Set<String> = WalkOptions().packageExtensions,
-                            lister: some DirectoryLister = BulkLister()) -> (items: [FileItem], error: Int32) {
+                            lister: some DirectoryLister = BulkLister(), sorted: Bool = true) -> (items: [FileItem], error: Int32) {
         var items: [FileItem] = []
         let prefix = path == "/" ? "" : path
         let err = lister.forEachEntry(inDirectory: path) { e in
@@ -39,6 +41,7 @@ public enum DirectoryListing {
                                   isSymlink: e.kind == .symlink, isHidden: e.isHidden, isDataless: e.isDataless,
                                   size: e.size, mtime: e.mtime))
         }
+        if !sorted { return (items, err) }
         items.sort { a, b in
             let ad = a.isDirectory && !a.isPackage, bd = b.isDirectory && !b.isPackage
             if ad != bd { return ad }
