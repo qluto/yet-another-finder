@@ -2,11 +2,11 @@ import AppKit
 import YAFCore
 
 extension SelfTest {
-    /// `YAF --selftest-edit`: rename, new file/folder, duplicate, sorting, multi-trash, bookmarks,
+    /// `YAF --selftest-edit [outdir]` (the key guide is rendered into outdir): rename, new file/folder, duplicate, sorting, multi-trash, bookmarks,
     /// the jump list, typed paths, the folder filter and search filters, driven through the real
     /// window controller. Headless; nothing outside a temp folder is read or written (bookmarks
     /// and visits stay in memory, the Trash is a temp folder).
-    static func edit() -> Bool {
+    static func edit(outDir: String? = nil) -> Bool {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent("yaf-edit-\(UUID().uuidString)").path
@@ -246,6 +246,47 @@ extension SelfTest {
         c.perform(.sort(.name))
         print(String(format: "    open 5,000 files: by name %.1f ms, by size %.1f ms", byName, bySize))
         report("ordering by size opens a big folder no slower than by name", bySize <= byName * 1.2 + 2, String(format: "%.1f vs %.1f ms", bySize, byName))
+
+        // 13. The key guide.
+        c.navigate(to: root, select: nil)
+        c.selectForTesting("big.bin")
+        _ = c.handleKey(KeyPress("?"))
+        let guide = c.keyGuide
+        let texts = guide?.labelsForTesting ?? []
+        let all = L.keyGuide.sections.flatMap { [$0.title] + $0.entries.flatMap { [$0.keys, $0.text] } }
+        report("? shows the key guide with every section and key", guide != nil && all.allSatisfy(texts.contains), "\(texts.count) labels, \(all.count) expected")
+        let cardFrame = guide?.cardFrameForTesting ?? .zero
+        report("…in three columns, inside the window, nothing cut off", guide?.columnCountForTesting == 3
+               && c.window!.contentView!.bounds.insetBy(dx: 20, dy: 20).contains(cardFrame)
+               && (guide?.contentHeightForTesting ?? 1e9) <= (guide?.visibleHeightForTesting ?? 0) + 0.5,
+               "card=\(cardFrame) content=\(guide?.contentHeightForTesting ?? -1) visible=\(guide?.visibleHeightForTesting ?? -1)")
+        if let outDir, let guide {
+            try? fm.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+            snapshot(c.window!, guide, outDir + "/keyguide.png")
+        }
+        _ = c.handleKey(KeyPress("j"))
+        report("keys go to the guide, not the list", c.selectedName == "big.bin" && c.keyGuide != nil)
+        // The window's smallest size: fewer columns, and the rest is reached by scrolling.
+        let small = KeyGuideView(frame: NSRect(x: 0, y: 0, width: 700, height: 400))
+        report("at the smallest window size it uses two columns and scrolls", small.columnCountForTesting == 2
+               && small.contentHeightForTesting > small.visibleHeightForTesting && small.bounds.contains(small.cardFrameForTesting),
+               "cols=\(small.columnCountForTesting) content=\(small.contentHeightForTesting) visible=\(small.visibleHeightForTesting)")
+        small.handle(KeyPress("j"))
+        report("j scrolls it", small.scrollOffsetForTesting == 48, "\(small.scrollOffsetForTesting)")
+        var closed = false
+        small.onClose = { closed = true }
+        small.handle(KeyPress("q"))
+        report("another key asks to close", closed)
+        _ = c.handleKey(KeyPress("?"))
+        report("? closes it", c.keyGuide == nil && guide?.superview == nil)
+        _ = c.handleKey(KeyPress("?"))
+        _ = c.handleKey(KeyPress(special: .escape))
+        report("esc closes it", c.keyGuide == nil)
+        _ = c.handleKey(KeyPress("?"))
+        _ = c.handleKey(KeyPress("d"))
+        _ = c.handleKey(KeyPress("d"))
+        report("another key only closes it (the first d is not half of dd)", c.keyGuide == nil && exists("big.bin") && c.selectedName == "big.bin")
+        _ = c.handleKey(KeyPress(special: .escape))
 
         c.window!.close()
         print(ok ? "selftest-edit: OK" : "selftest-edit: FAILED")

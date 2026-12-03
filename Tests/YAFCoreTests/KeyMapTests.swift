@@ -98,4 +98,47 @@ import Testing
         #expect(run([KeyPress("w", .control), KeyPress("j"), KeyPress("j")]) == [.none, .none, .move(1)])
         #expect(run([KeyPress("h")]) == [.parent]) // h is the way up; - is not reserved for it
     }
+
+    /// Every key the guide lists as plainly typed does something, in both languages' guides.
+    @Test func keyGuideListsOnlyWorkingKeys() {
+        #expect(run([KeyPress("?")]) == [.help])
+        let guide = L.keyGuide
+        #expect(guide.sections.count == 6)
+        var checked = 0
+        for section in guide.sections where section.title != guide.sections[2].title { // not "while typing"
+            for entry in section.entries {
+                for token in entry.keys.components(separatedBy: " / ") {
+                    var keys: [KeyPress] = []
+                    switch token {
+                    case "⏎": keys = [KeyPress(special: .enter)]
+                    case "space": keys = [KeyPress(special: .space)]
+                    case "tab": keys = [KeyPress(special: .tab)]
+                    case "m a–z": keys = [KeyPress("m"), KeyPress("a")]
+                    case "' a–z": keys = [KeyPress("'"), KeyPress("a")]
+                    default:
+                        for part in token.split(separator: " ") {
+                            if part.hasPrefix("⌃") { keys.append(KeyPress(part.last!, .control)) } else { keys += part.map { KeyPress($0) } }
+                        }
+                    }
+                    let actions = run(keys)
+                    #expect(actions.last != BrowserAction.none, "\(token) does nothing")
+                    #expect(actions.dropLast().allSatisfy { $0 == .none }, "\(token) acts before its last key")
+                    checked += 1
+                }
+            }
+        }
+        #expect(checked >= 45)
+    }
+
+    @Test func keyGuideColumns() {
+        let guide = L.keyGuide
+        for n in 1...3 {
+            let cols = guide.columns(n)
+            #expect(cols.count == n)
+            #expect(cols.flatMap { $0 } == guide.sections) // order kept, nothing lost
+            #expect(cols.allSatisfy { !$0.isEmpty })
+        }
+        let heights = guide.columns(3).map { $0.reduce(0) { $0 + $1.entries.count + 2 } }
+        #expect(heights.max()! - heights.min()! <= 8, "\(heights)")
+    }
 }

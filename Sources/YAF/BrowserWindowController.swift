@@ -105,6 +105,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         case running(PasteMode, CancelToken, FileOpProgress?)
     }
     var pasteState = PasteState.idle
+    /// The `?` key guide while it is up.
+    private(set) var keyGuide: KeyGuideView?
 
     // Views
     let table = KeyTableView()
@@ -580,6 +582,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         case .setMark(let c): setMark(c)
         case .jumpMark(let c): jumpToMark(c)
         case .trashShelf: beginTrashShelf()
+        case .help: toggleKeyGuide()
         case .newWindow: NSApp.sendAction(#selector(AppDelegate.newWindow(_:)), to: nil, from: self)
         case .closeWindow: window?.performClose(nil)
         case .zoomTiles(let d): if case .tiles = preview.content { preview.tileGrid.zoom(by: d) }
@@ -672,6 +675,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private func handleTableKey(_ e: NSEvent) -> Bool {
         guard let key = KeyTranslation.keyPress(e) else { return false }
+        return handleKey(key)
+    }
+
+    /// A key pressed while the list has the focus.
+    func handleKey(_ key: KeyPress) -> Bool {
+        if let keyGuide {
+            // ? toggles; the guide scrolls with j/k and closes on anything else.
+            if key.character == "?" { toggleKeyGuide() } else { keyGuide.handle(key) }
+            return true
+        }
         if handlePasteKey(key) { return true }
         if key.special == .escape {
             if mode == .search { endSearch(restore: true); return true }
@@ -686,9 +699,27 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         return true
     }
 
+    // MARK: - Key guide
+
+    func toggleKeyGuide() {
+        if let keyGuide {
+            keyGuide.removeFromSuperview()
+            self.keyGuide = nil
+            return
+        }
+        guard let content = window?.contentView else { return }
+        let guide = KeyGuideView(frame: content.bounds)
+        guide.autoresizingMask = [.width, .height]
+        guide.onClose = { [weak self] in if self?.keyGuide != nil { self?.toggleKeyGuide() } }
+        content.addSubview(guide)
+        keyGuide = guide
+        window?.makeFirstResponder(table) // keys go through the list's handler
+    }
+
     // MARK: - Search
 
     func beginSearch(_ kind: SearchKind) {
+        if keyGuide != nil { toggleKeyGuide() }
         if prompt != nil { endPrompt() }
         if mode == .search {
             if kind == searchKind { window?.makeFirstResponder(searchField); return }

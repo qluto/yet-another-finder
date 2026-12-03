@@ -64,6 +64,7 @@ public enum BrowserAction: Equatable, Sendable {
     case newWindow          // ⌃w n (⌘N)
     case closeWindow        // ⌃w c / ⌃w q (⌘W)
     case zoomTiles(Int)     // + / - / = : photo tiles larger, smaller, standard size (⌘+ ⌘- ⌘0)
+    case help               // ?: the key guide
 }
 
 /// Normal-mode keyboard state machine (vim-like with macOS fallbacks).
@@ -201,6 +202,7 @@ public struct KeyMap: Sendable {
         case "+": return .zoomTiles(1)
         case "-": return .zoomTiles(-1)
         case "=": return .zoomTiles(0)
+        case "?": return .help
         case "f": return .filter
         case "z": return .jump
         case "~": return .goHome

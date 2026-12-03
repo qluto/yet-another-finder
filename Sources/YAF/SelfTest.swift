@@ -9,8 +9,8 @@ import YAFCore
 enum SelfTest {
     static func runIfRequested() {
         if CommandLine.arguments.contains("--selftest-nav") { exit(navTiming() ? 0 : 1) }
-        if CommandLine.arguments.contains("--selftest-edit") {
-            exit(edit() ? 0 : 1)
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-edit") {
+            exit(edit(outDir: CommandLine.arguments.indices.contains(i + 1) ? CommandLine.arguments[i + 1] : nil) ? 0 : 1)
         }
         if CommandLine.arguments.contains("--selftest-indexpool") {
             exit(indexPool() ? 0 : 1)

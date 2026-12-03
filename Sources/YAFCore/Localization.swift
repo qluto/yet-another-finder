@@ -97,8 +97,8 @@ public enum L {
           "Search below this folder (spaces = AND · narrow with ext:md kind:image >10mb new:7d)")
     }
     public static var keyHints: String {
-        t("で検索 · j/k 移動 · l/⏎ 開く · h 上へ · z ジャンプ · : パス · f 絞り込み · cw 名前変更 · cp 複製 · a/A 新規 · sn/ss/sm 並べ替え · y シェルフ · p/P 貼り付け · dd ゴミ箱 · u 取り消し",
-          "search · j/k move · l/⏎ open · h up · z jump · : path · f filter · cw rename · cp duplicate · a/A new · sn/ss/sm sort · y shelf · p/P paste · dd trash · u undo")
+        t("で検索 · ? キー一覧 · j/k 移動 · l/⏎ 開く · h 上へ · z ジャンプ · : パス · f 絞り込み · cw 名前変更 · cp 複製 · a/A 新規 · sn/ss/sm 並べ替え · y シェルフ · p/P 貼り付け · dd ゴミ箱 · u 取り消し",
+          "search · ? all keys · j/k move · l/⏎ open · h up · z jump · : path · f filter · cw rename · cp duplicate · a/A new · sn/ss/sm sort · y shelf · p/P paste · dd trash · u undo")
     }
     public static var searchHints: String {
         t("⏎ 移動 · ⌘⏎ 開く · ↑↓/⌃n⌃p 選択 · tab リストへ · esc 終了",
