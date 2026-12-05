@@ -137,9 +137,16 @@ final class SharedIndex {
     private var tableBuilding = false
     private var tableDirty = false
     private var stopped = false
-    /// Index updates are published (table rebuild, stats, search rerun) at most this often, so a
-    /// file growing under the root doesn't keep the CPU busy. The listing refresh is not throttled.
-    static let publishInterval: TimeInterval = 1.0
+    /// Index updates are published (table rebuild, stats, search rerun) at most once per
+    /// `publishInterval`, so a file growing under the root doesn't keep the CPU busy. The listing
+    /// refresh is not throttled.
+    static let minPublishInterval: TimeInterval = 1.0
+    /// The interval grows with the cost of the last table build (a whole-disk index takes a few
+    /// hundred ms): keeping the table current then costs at most 1/this of one core.
+    static let buildCostFactor: Double = 5
+    private var publishInterval: TimeInterval {
+        max(Self.minPublishInterval, Self.buildCostFactor * (table?.buildSeconds ?? 0))
+    }
     private var lastPublish = Date.distantPast
     private var publishScheduled = false
     /// Where events, updates and saves run (one at a time).
@@ -270,13 +277,14 @@ final class SharedIndex {
     /// Leading edge right away, then at most one trailing publish per interval.
     private func publish(_ idx: FileIndex) {
         let since = Date().timeIntervalSince(lastPublish)
-        if since >= Self.publishInterval {
+        let interval = publishInterval
+        if since >= interval {
             lastPublish = Date()
             rebuildTable(idx)
             notifyProgress()
         } else if !publishScheduled {
             publishScheduled = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + (Self.publishInterval - since)) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + (interval - since)) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.publishScheduled = false
@@ -310,8 +318,14 @@ final class SharedIndex {
                         self.table = built
                         self.notifyProgress()
                     }
-                    // Changed (or replaced: a restarted index finished while this one built) meanwhile.
-                    if dirty || current !== idx, current.snapshot().complete { self.rebuildTable(current) }
+                    // Replaced meanwhile (a restarted index finished while this one built): build now.
+                    // Changed meanwhile: through the throttle, or a build longer than the interval
+                    // would start the next one right away, again and again.
+                    if current !== idx, current.snapshot().complete {
+                        self.rebuildTable(current)
+                    } else if dirty {
+                        self.publish(current)
+                    }
                 }
             }
         }

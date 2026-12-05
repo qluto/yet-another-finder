@@ -508,7 +508,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
            let stats = t.stats(scope: scope, recentLimit: 0) {
             // Ordering by size needs the folder sizes now (a table lookup), or every folder would
             // start at the bottom and jump into place a moment later. A table that is one update
-            // behind is close enough to start with; refreshDirSizes below brings the exact sizes.
+            // behind is close enough (stats keep using it until the next one is built).
             for c in stats.children { dirSizes[c.name] = c.bytes }
             dirSizesComplete = t.indexID == index.snapshot().indexID
         }
@@ -857,25 +857,35 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             : L.indexing(s.entryCount)
     }
 
-    /// Throttled: at most every 0.5 s while the walk is running, and once when it finishes.
-    private func shouldRecompute(_ key: String, _ snap: FileIndex.Snapshot, force: Bool) -> Bool {
-        if force { lastStatsAt[key] = (snap.indexID, snap.entryCount, Date()); return true }
+    /// What folder stats are computed from. Once the index is complete that is its folder table
+    /// (a lookup), even when the table is an update behind: a newer one follows, and a full scan
+    /// of a whole-disk index costs as much as building the table. A scan only while walking.
+    private func statsTable(_ snap: FileIndex.Snapshot) -> FolderTable? {
+        snap.complete ? indexer.table : nil
+    }
+
+    /// Throttled: at most every 0.5 s while the walk is running, and once when it finishes; after
+    /// that, once per new folder table.
+    private func shouldRecompute(_ key: String, _ snap: FileIndex.Snapshot, table: FolderTable?, force: Bool) -> Bool {
+        // Same generation and count = same content (the walk only appends within a generation).
+        let source = table.map { ($0.indexID, -1) } ?? (snap.indexID, snap.entryCount)
+        if force { lastStatsAt[key] = (source.0, source.1, Date()); return true }
         if let (gen, n, t) = lastStatsAt[key] {
-            // Same generation and count = same content (the walk only appends within a generation).
-            if gen == snap.indexID && n == snap.entryCount { return false }
+            if gen == source.0 && n == source.1 { return false }
             if !snap.complete && Date().timeIntervalSince(t) < 0.5 { return false }
         }
-        lastStatsAt[key] = (snap.indexID, snap.entryCount, Date())
+        lastStatsAt[key] = (source.0, source.1, Date())
         return true
     }
 
     private func refreshDirSizes(force: Bool) {
         guard let index = indexer.index else { return }
         let snap = index.snapshot()
-        guard shouldRecompute("sizes:" + currentPath, snap, force: force) else { return }
+        let table = statsTable(snap)
+        guard shouldRecompute("sizes:" + currentPath, snap, table: table, force: force) else { return }
         let scope = self.scope, path = currentPath
         statsQueue.async { [weak self] in
-            let stats = DirectoryStats.compute(snapshot: snap, scope: scope, recentLimit: 0)
+            let stats = table?.stats(scope: scope, recentLimit: 0) ?? DirectoryStats.compute(snapshot: snap, scope: scope, recentLimit: 0)
             var sizes: [String: Int64] = [:]
             for c in stats.children { sizes[c.name] = c.bytes }
             DispatchQueue.main.async {
@@ -902,7 +912,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         guard let target = vizTarget(), let index = indexer.index,
               let scope = IndexManager.scope(of: target.path, under: index.root) else { return }
         let snap = index.snapshot()
-        guard shouldRecompute("viz:" + target.path, snap, force: force) else { return }
+        let table = statsTable(snap)
+        guard shouldRecompute("viz:" + target.path, snap, table: table, force: force) else { return }
         statsGen += 1
         let gen = statsGen
         let model = preview.vizModel
@@ -912,7 +923,6 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             model.stats = nil
         }
         let path = target.path
-        let table = indexer.table?.indexID == snap.indexID ? indexer.table : nil
         // Child folders shown in the overview (first rows only), for badges / chain collapse.
         let childDirs: [FileItem] = {
             guard case .overview(let p) = preview.content, p == path, overview.showChildren else { return [] }
@@ -923,6 +933,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         statsQueue.async { [weak self] in
             // Stage 2: index aggregates (from the folder table once the index is complete — a
             // lookup instead of a full scan), git branch, and per-child badges / chains.
+            // (A folder newer than the table is not in it yet: scanned, once per table.)
             let stats = table?.stats(scope: scope) ?? DirectoryStats.compute(snapshot: snap, scope: scope)
             let branch = GitInfo.branch(inFolder: path)
             var extras: [String: OverviewModel.ChildExtra] = [:]

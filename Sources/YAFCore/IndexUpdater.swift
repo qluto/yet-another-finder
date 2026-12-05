@@ -159,12 +159,15 @@ public final class IndexUpdater: @unchecked Sendable {
                 }
                 return ([key] + Self.ancestors(of: key)).first(where: contentRoots.contains)
             }
+            // Removed after the loop: removing while iterating would copy the whole map.
+            var forget: [String] = []
             for (key, ci) in dirChunk {
                 guard let root = owner(key) else { continue }
                 removeParents.insert(key)
                 if ci >= 0 { affected.insert(ci) }
-                if key != root || goneRoots.contains(key) { dirChunk[key] = nil }
+                if key != root || goneRoots.contains(key) { forget.append(key) }
             }
+            for key in forget { dirChunk[key] = nil }
         }
         // Parents of patched folders: their chunk is rewritten to carry the new mtime.
         let patchParents = Set(mtimePatches.keys.map(Self.parent))

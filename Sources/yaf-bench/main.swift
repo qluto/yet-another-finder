@@ -57,6 +57,43 @@ if let i = CommandLine.arguments.firstIndex(of: "--store"), CommandLine.argument
     print(String(format: "after load, in the background: updater setup %.0f ms, folder table %.0f ms", updater * 1000, table * 1000))
     exit(loadedCount == n ? 0 : 1)
 }
+if let i = CommandLine.arguments.firstIndex(of: "--table"), CommandLine.arguments.count > i + 1 {
+    // yaf-bench --table <store dir>: cost of the per-folder table (and of a full stats scan) on
+    // saved indexes. Point it at a COPY of the cache: loading deletes files it can't use.
+    let store = IndexStore(directory: URL(fileURLWithPath: CommandLine.arguments[i + 1]), minEntries: 0)
+    func ms(_ body: () -> Void) -> Double {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        body()
+        return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+    }
+    for h in store.catalog().sorted(by: { $0.entryCount > $1.entryCount }) {
+        guard let opts = [WalkOptions(includeHidden: false), WalkOptions(includeHidden: true)].first(where: { $0.key == h.optionsKey }) else { continue }
+        let index = FileIndex(root: h.root)
+        guard store.restore(into: index, options: opts) != nil else { continue }
+        let snap = index.snapshot()
+        var table: FolderTable?
+        let build = (0..<3).map { _ in ms { table = FolderTable.build(snap) } }.min()!
+        let scan = (0..<3).map { _ in ms { _ = DirectoryStats.compute(snapshot: snap, scope: "") } }.min()!
+        print(String(format: "%@ (%@)  entries %d  folders %d  table build %.0f ms  stats scan %.0f ms",
+                     h.root, opts.includeHidden ? "hidden" : "visible", snap.entryCount, table?.folderCount ?? 0, build, scan))
+        // Same answers as the full scan, on real data (every 997th folder).
+        var scopes = [""], mismatches = 0
+        for c in snap.chunks { for j in 0..<c.count where c.flags[j].contains(.directory) && !c.flags[j].contains(.package) { scopes.append(c.path(j)) } }
+        let checked = scopes.enumerated().filter { $0.offset % 997 == 0 }.map(\.element)
+        for scope in checked {
+            let full = DirectoryStats.compute(snapshot: snap, scope: scope)
+            guard let fast = table?.stats(scope: scope) else { mismatches += 1; print("  missing \(scope)"); continue }
+            func key(_ c: DirectoryStats.Child) -> String { "\(c.name)|\(c.bytes)|\(c.files)|\(c.isDirectory)|\(c.newest)|\(c.bytes > 0 ? c.dominantKind.rawValue : "-")" }
+            let same = fast.fileCount == full.fileCount && fast.dirCount == full.dirCount && fast.totalBytes == full.totalBytes
+                && Set(fast.children.map(key)) == Set(full.children.map(key))
+                && Set(fast.kinds.map { "\($0.kind)|\($0.files)|\($0.bytes)" }) == Set(full.kinds.map { "\($0.kind)|\($0.files)|\($0.bytes)" })
+                && fast.recent.map(\.mtime) == full.recent.map(\.mtime)
+            if !same { mismatches += 1; if mismatches <= 3 { print("  differs: \(scope.isEmpty ? "(root)" : scope)") } }
+        }
+        print("  checked \(checked.count) folders against the full scan: \(mismatches) differ")
+    }
+    exit(0)
+}
 if let i = CommandLine.arguments.firstIndex(of: "--thumbs") {
     ThumbBench.run(workdir: CommandLine.arguments[i + 1])
     exit(0)

@@ -21,6 +21,9 @@ enum SelfTest {
         if CommandLine.arguments.contains("--selftest-fsevents") {
             exit(fsevents() ? 0 : 1)
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest-churn"), CommandLine.arguments.count > i + 2 {
+            exit(churn(root: CommandLine.arguments[i + 1], scratch: CommandLine.arguments[i + 2]) ? 0 : 1)
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--selftest-shelf"), CommandLine.arguments.count > i + 1 {
             exit(shelf(outDir: CommandLine.arguments[i + 1]) ? 0 : 1)
         }
@@ -734,6 +737,53 @@ enum SelfTest {
     /// Shelf end to end in a temp tree, headless: y / Y / drop, p with conflicts, P, u, esc, persistence.
     /// FSEvents: changes made by other apps show up in the listing, search and index without a
     /// re-walk; search mode and the cursor stay put. Temp folder only, never on screen.
+    /// CPU cost of keeping a (large) index current while files keep changing: a window on `root`
+    /// (e.g. "/"), then 15 s of writes in a new folder under `scratch`, which must lie inside the
+    /// index and not be hidden. Only that new folder is written, and it is removed afterwards.
+    ///   YAF --selftest-churn / ~/somewhere/visible
+    static func churn(root: String, scratch: String) -> Bool {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let fm = FileManager.default
+        let dir = (scratch as NSString).expandingTildeInPath + "/yaf-churn-\(UUID().uuidString)"
+        guard (try? fm.createDirectory(atPath: dir, withIntermediateDirectories: false)) != nil else { print("cannot create \(dir)"); return false }
+        defer { try? fm.removeItem(atPath: dir) }
+        func spin(_ t: Double) {
+            let end = Date().addingTimeInterval(t)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        }
+        func cpu() -> Double {
+            var u = rusage()
+            getrusage(RUSAGE_SELF, &u)
+            return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+        }
+        let c = BrowserWindowController(path: root, shelf: ShelfStore(defaultsKey: nil))
+        c.window!.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 780), display: false)
+        let t0 = Date()
+        while !(c.indexForTesting?.snapshot().complete ?? false) || c.tableBuildsForTesting == 0 {
+            spin(0.1)
+            if Date().timeIntervalSince(t0) > 300 { print("walk did not finish"); return false }
+        }
+        spin(3) // first table, initial stats
+        let entries = c.indexForTesting?.snapshot().entryCount ?? 0
+        let builds0 = c.tableBuildsForTesting
+        let cpu0 = cpu(), w0 = Date()
+        let log = dir + "/grow.log"
+        fm.createFile(atPath: log, contents: nil)
+        let h = FileHandle(forWritingAtPath: log)
+        var n = 0
+        while Date().timeIntervalSince(w0) < 15 {
+            h?.seekToEndOfFile(); h?.write(Data(repeating: 0x41, count: 4096))
+            fm.createFile(atPath: dir + "/f\(n % 50).o", contents: Data(count: n)); n += 1
+            spin(0.05)
+        }
+        try? h?.close()
+        let used = cpu() - cpu0, wall = Date().timeIntervalSince(w0)
+        print(String(format: "churn: index %d entries (walk+table %.1fs); 15 s of writes: CPU %.2fs = %.0f%% of one core, %d table builds",
+                     entries, w0.timeIntervalSince(t0), used, used / wall * 100, c.tableBuildsForTesting - builds0))
+        c.window?.close()
+        return true
+    }
+
     static func fsevents() -> Bool {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let fm = FileManager.default

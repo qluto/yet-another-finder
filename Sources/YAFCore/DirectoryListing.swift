@@ -167,14 +167,36 @@ public enum FileKind: String, Sendable, CaseIterable {
     }
 
     static func classify(text: UnsafeBufferPointer<UInt8>, start: Int, end: Int, isPackage: Bool) -> FileKind {
+        allCases[ordinal(text: text, start: start, end: end, isPackage: isPackage)]
+    }
+
+    /// Position in `allCases` of the kind of the name in `text[start..<end]`. Allocation-free
+    /// (called once per file when aggregating a whole index).
+    static func ordinal(text: UnsafeBufferPointer<UInt8>, start: Int, end: Int, isPackage: Bool) -> Int {
         var dot = end - 1
         while dot > start && text[dot] != UInt8(ascii: ".") { dot -= 1 }
-        guard dot > start, end - dot <= 10 else { return isPackage ? .app : .other }
-        var ext = ""
+        guard dot > start, end - dot <= 10 else { return isPackage ? appOrdinal : otherOrdinal }
+        // Every known extension fits in 8 bytes: a longer one is unknown (.other).
+        guard end - dot - 1 <= 8 else { return otherOrdinal }
+        var key: UInt64 = 0
         for k in (dot + 1)..<end {
             let b = text[k]
-            ext.unicodeScalars.append(Unicode.Scalar((b >= 65 && b <= 90) ? b | 0x20 : b))
+            key = key << 8 | UInt64((b >= 65 && b <= 90) ? b | 0x20 : b)
         }
-        return classify(ext: ext, isPackage: isPackage)
+        if isPackage && key == appKey { return appOrdinal }
+        return packedTable[key] ?? otherOrdinal
     }
+
+    private static func pack(_ ext: String) -> UInt64? {
+        guard ext.utf8.count <= 8 else { return nil }
+        return ext.utf8.reduce(0) { $0 << 8 | UInt64($1) }
+    }
+    private static let packedTable: [UInt64: Int] = {
+        var t: [UInt64: Int] = [:]
+        for (ext, kind) in table { if let k = pack(ext) { t[k] = allCases.firstIndex(of: kind)! } }
+        return t
+    }()
+    private static let appKey = pack("app")!
+    private static let appOrdinal = allCases.firstIndex(of: .app)!
+    private static let otherOrdinal = allCases.firstIndex(of: .other)!
 }
