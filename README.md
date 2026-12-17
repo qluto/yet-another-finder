@@ -4,6 +4,8 @@
 
 ## 使い方
 
+macOS 26 以降と Swift 6.2 以降を含む Xcode が必要です（動作確認は Xcode 27.2）。配布用のビルドはないので、ソースからビルドしてください。
+
 ```sh
 ./scripts/install.sh                    # ビルド → /Applications/YAF.app に入れ替え → ~/.local/bin/yaf を作成
 ./scripts/bundle.sh                     # build/YAF.app を作るだけ（release, Developer ID 署名）
@@ -181,3 +183,6 @@ yaf -g ~/Pictures  # YAF を前面に出さずに開く
 - 保存するのは内蔵ボリュームだけ。外付けやネットワークのボリュームは毎回走査する（イベント ID は Mac ごとの連番なので、ほかの Mac で変更されたドライブは差分を再生できない）
 - 保存のタイミングは、走査の完了時と、索引を手放すとき・終了時（変更があった場合のみ）
 
+## ライセンス
+
+[MIT](LICENSE)

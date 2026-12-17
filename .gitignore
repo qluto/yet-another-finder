@@ -2,3 +2,8 @@
 build/
 *.xcodeproj/xcuserdata/
 .DS_Store
+
+# Local notes, not published
+/tasks/
+/reports/
+/research_notes/
