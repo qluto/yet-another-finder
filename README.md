@@ -128,7 +128,8 @@ yaf -g ~/Pictures  # YAF を前面に出さずに開く
 
 - `scripts/bundle.sh` は、キーチェーンにある最初の「Developer ID Application」証明書で署名する（hardened runtime と secure timestamp 付き）。別の証明書を使うときは `YAF_SIGN_IDENTITY` で指定する。証明書が見つからなければアドホック署名にする
 - Developer ID で署名すると、作り直してもアプリの同一性（バンドル ID ＋チーム ID）が変わらないため、フォルダへのアクセス許可などを毎回聞かれずに済む
-- 公証（notarization）はしていない。自分の Mac でビルドしたものはそのまま起動できるが、他の Mac に配るときは公証が必要
+- `scripts/bundle.sh` は公証（notarization）をしない。自分の Mac でビルドしたものはそのまま起動できるが、他の Mac に配るときは公証が必要
+- GitHub Actions: push と PR ごとにテストとビルド（アドホック署名）を行う（`ci.yml`）。`v*` タグの push か手動実行で、Developer ID 署名と公証まで済ませた `YAF.zip` を成果物（artifact）に残す（`release.yml`）
 
 ## 注意
 
