@@ -49,53 +49,17 @@ public final class SearchSession {
         var next = [[Hit]](repeating: [], count: chunks.count)
         let scope = self.scope
         let scanned = Atomicish()
-        let filter = query.filter, hasFilter = !query.filter.isEmpty, hasTerms = query.hasTerms
 
         next.withUnsafeMutableBufferPointer { buffer in
             let out = UnsafeSendableBuffer(base: buffer.baseAddress!)
             DispatchQueue.concurrentPerform(iterations: chunks.count) { ci in
                 let chunk = chunks[ci]
-                let buffer = query.caseSensitive ? chunk.bytes : chunk.lower
-                var hits: [Hit] = []
-                chunk.bytes.withUnsafeBufferPointer { original in
-                chunk.lower.withUnsafeBufferPointer { lowered in
-                buffer.withUnsafeBufferPointer { text in
-                    chunk.starts.withUnsafeBufferPointer { starts in
-                        func test(_ i: Int) {
-                            let s = Int(starts[i]), e = Int(starts[i + 1])
-                            var start = s
-                            if !scope.isEmpty {
-                                guard e - s > scope.count, hasPrefix(original, s, scope) else { return }
-                                start = s + scope.count
-                            }
-                            let base = max(0, Int(chunk.baseOffsets[i]) - (start - s))
-                            if hasFilter {
-                                let f = chunk.flags[i]
-                                let pkg = f.contains(.package)
-                                guard filter.matches(name: lowered[(s + Int(chunk.baseOffsets[i]))..<e],
-                                                     isFolder: f.contains(.directory) && !pkg, isPackage: pkg,
-                                                     size: chunk.sizes[i], mtime: chunk.mtimes[i], now: query.now) else { return }
-                                if !hasTerms {
-                                    hits.append(Hit(chunk: Int32(ci), index: Int32(i),
-                                                    score: filter.rank(size: chunk.sizes[i], mtime: chunk.mtimes[i]), length: Int32(e - start)))
-                                    return
-                                }
-                            }
-                            if let sc = FuzzyMatcher.score(query, text: text, start: start, end: e, baseOffset: base) {
-                                hits.append(Hit(chunk: Int32(ci), index: Int32(i), score: sc, length: Int32(e - start)))
-                            }
-                        }
-                        if refine && ci < previous.count {
-                            for h in previous[ci] { test(Int(h.index)) }
-                            scanned.add(previous[ci].count)
-                        } else {
-                            for i in 0..<chunk.count { test(i) }
-                            scanned.add(chunk.count)
-                        }
-                    }
-                }
-                }
-                }
+                let only: [Hit]? = refine && ci < previous.count ? previous[ci] : nil
+                // One specialized loop per case mode, rather than a branch per entry.
+                let hits = query.caseSensitive
+                    ? Self.scan(chunk, ci, only: only, query: query, scope: scope, fold: AsStored.self)
+                    : Self.scan(chunk, ci, only: only, query: query, scope: scope, fold: ASCIILower.self)
+                scanned.add(only?.count ?? chunk.count)
                 out.base[ci] = hits
             }
         }
@@ -107,6 +71,47 @@ public final class SearchSession {
         let total = next.reduce(0) { $0 + $1.count }
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
         return SearchResult(top: top, total: total, scanned: scanned.value, elapsed: elapsed, refined: refine)
+    }
+
+    /// Hits in one chunk: every entry, or only the entries in `only` (refining earlier hits).
+    private static func scan<F: ByteFold>(_ chunk: IndexChunk, _ ci: Int, only: [Hit]?, query: FuzzyQuery,
+                                          scope: [UInt8], fold: F.Type) -> [Hit] {
+        let filter = query.filter, hasFilter = !query.filter.isEmpty, hasTerms = query.hasTerms
+        var hits: [Hit] = []
+        chunk.bytes.withUnsafeBufferPointer { text in
+            chunk.starts.withUnsafeBufferPointer { starts in
+                func test(_ i: Int) {
+                    let s = Int(starts[i]), e = Int(starts[i + 1])
+                    var start = s
+                    if !scope.isEmpty {
+                        guard e - s > scope.count, hasPrefix(text, s, scope) else { return }
+                        start = s + scope.count
+                    }
+                    let base = max(0, Int(chunk.baseOffsets[i]) - (start - s))
+                    if hasFilter {
+                        let f = chunk.flags[i]
+                        let pkg = f.contains(.package)
+                        guard filter.matches(name: text[(s + Int(chunk.baseOffsets[i]))..<e],
+                                             isFolder: f.contains(.directory) && !pkg, isPackage: pkg,
+                                             size: chunk.sizes[i], mtime: chunk.mtimes[i], now: query.now) else { return }
+                        if !hasTerms {
+                            hits.append(Hit(chunk: Int32(ci), index: Int32(i),
+                                            score: filter.rank(size: chunk.sizes[i], mtime: chunk.mtimes[i]), length: Int32(e - start)))
+                            return
+                        }
+                    }
+                    if let sc = FuzzyMatcher.score(query, text, start, e, base, fold) {
+                        hits.append(Hit(chunk: Int32(ci), index: Int32(i), score: sc, length: Int32(e - start)))
+                    }
+                }
+                if let only {
+                    for h in only { test(Int(h.index)) }
+                } else {
+                    for i in 0..<chunk.count { test(i) }
+                }
+            }
+        }
+        return hits
     }
 
     public func reset() {

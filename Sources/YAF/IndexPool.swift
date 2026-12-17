@@ -17,8 +17,10 @@ final class IndexPool {
     /// Indexes no window uses any more, kept briefly so stepping out of a tree and back
     /// (`l` into node_modules, `h` back) neither re-walks nor reloads.
     private var idle: [(index: SharedIndex, timer: Timer)] = []
-    static let idleLimit = 2
-    static let idleSeconds: TimeInterval = 60
+    static let idleLimit = 1
+    static let idleSeconds: TimeInterval = 30
+    /// Updated by AppDelegate; defaults true so headless self-tests stay active.
+    var appIsActive = true
     /// Headers of the saved indexes (read lazily, dropped whenever a file is written or removed).
     private var catalog: [IndexStore.Header]?
 
@@ -30,8 +32,11 @@ final class IndexPool {
         let testing = CommandLine.arguments.contains { $0.hasPrefix("--selftest") || $0 == "--render-file" }
         store = testing ? nil : .appDefault
         if let store {
-            // Keep the saved indexes bounded, off the launch path.
-            DispatchQueue.global(qos: .background).async { store.prune() }
+            // Keep the saved indexes bounded, deferred off the launch path.
+            DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 5) {
+                IndexStore.removeOldFormats()
+                store.prune()
+            }
         }
     }
 
@@ -104,6 +109,17 @@ final class IndexPool {
         catalog = nil
     }
 
+    /// Reclaims memory when the app is idle in the background or under memory pressure.
+    func trimForIdle(dropIdle: Bool, dropTables: Bool, remapDrifted: Bool) {
+        if dropIdle {
+            for s in idle.map(\.index) { drop(s) }
+        }
+        for s in live {
+            if dropTables && !s.hasVisibleClient { s.dropTable() }
+            if remapDrifted { s.remapIfDrifted() }
+        }
+    }
+
     func catalogChanged() { catalog = nil }
     func noteWalkStarted() { walksStartedForTesting += 1 }
     func noteLoaded() { loadsForTesting += 1 }
@@ -123,12 +139,12 @@ final class SharedIndex {
     let options: WalkOptions
     let optionsKey: String
     private(set) var index: FileIndex
-    /// Per-folder aggregates, built once the walk completes (nil until then).
+    /// Per-folder aggregates, built once the walk completes (nil until then or while dormant).
     private(set) var table: FolderTable?
     private(set) var lastUpdate: IndexUpdateResult?
     private(set) var tableBuilds = 0
 
-    private struct Client { weak var manager: IndexManager? }
+    private struct Client { weak var manager: IndexManager?; var isVisible: Bool }
     private var clients: [ObjectIdentifier: Client] = [:]
     private var cancel = CancelToken()
     private var timer: Timer?
@@ -136,6 +152,7 @@ final class SharedIndex {
     private var session: UpdateSession?
     private var tableBuilding = false
     private var tableDirty = false
+    private var tableStale = false
     private var stopped = false
     /// Index updates are published (table rebuild, stats, search rerun) at most once per
     /// `publishInterval`, so a file growing under the root doesn't keep the CPU busy. The listing
@@ -145,12 +162,21 @@ final class SharedIndex {
     /// hundred ms): keeping the table current then costs at most 1/this of one core.
     static let buildCostFactor: Double = 5
     private var publishInterval: TimeInterval {
-        max(Self.minPublishInterval, Self.buildCostFactor * (table?.buildSeconds ?? 0))
+        let base = table?.buildSeconds ?? 0
+        if IndexPool.shared.appIsActive {
+            return max(Self.minPublishInterval, Self.buildCostFactor * base)
+        }
+        // Visible in background behind another app: gentler cadence to keep idle CPU minimal.
+        return max(4.0, 10.0 * base)
     }
     private var lastPublish = Date.distantPast
     private var publishScheduled = false
     /// Where events, updates and saves run (one at a time).
     private let queue = DispatchQueue(label: "yaf.index.update", qos: .utility)
+
+    var hasVisibleClient: Bool {
+        clients.values.contains { $0.manager != nil && $0.isVisible }
+    }
 
     init(root: String, options: WalkOptions, resume: IndexStore.Header?) {
         self.root = root
@@ -162,16 +188,84 @@ final class SharedIndex {
 
     // MARK: Clients
 
-    func add(_ m: IndexManager) {
-        clients[ObjectIdentifier(m)] = Client(manager: m)
+    func add(_ m: IndexManager, visible: Bool = true) {
+        let wasVisible = hasVisibleClient
+        clients[ObjectIdentifier(m)] = Client(manager: m, isVisible: visible)
         IndexPool.shared.retained(self)
+        updateVisibilityState(wasVisible: wasVisible)
     }
 
     func remove(_ m: IndexManager) {
+        let wasVisible = hasVisibleClient
         let id = ObjectIdentifier(m)
         clients[id] = nil
         session?.focuses.withLock { $0[id] = nil }
-        if clients.isEmpty { IndexPool.shared.released(self) }
+        if clients.isEmpty {
+            dropTable()
+            IndexPool.shared.released(self)
+        }
+        updateVisibilityState(wasVisible: wasVisible)
+    }
+
+    func setVisible(_ m: IndexManager, _ visible: Bool) {
+        let wasVisible = hasVisibleClient
+        clients[ObjectIdentifier(m)]?.isVisible = visible
+        updateVisibilityState(wasVisible: wasVisible)
+    }
+
+    private func updateVisibilityState(wasVisible: Bool) {
+        let nowVisible = hasVisibleClient
+        session?.paused.withLock { $0 = !nowVisible }
+        if !wasVisible && nowVisible && !stopped {
+            let idx = index
+            if let s = session {
+                queue.async {
+                    s.flushPaused { result in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated { [weak self] in
+                                guard let self else { return }
+                                if let result { self.delivered(idx, [], false, result, false) }
+                                if self.index === idx, !self.stopped, self.hasVisibleClient,
+                                   (self.table == nil || self.tableStale), idx.snapshot().complete {
+                                    self.tableStale = false
+                                    self.rebuildTable(idx)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (table == nil || tableStale) && idx.snapshot().complete {
+                tableStale = false
+                rebuildTable(idx)
+            }
+        }
+    }
+
+    func dropTable() {
+        guard table != nil else { return }
+        table = nil
+        tableStale = true
+    }
+
+    /// Periodically re-maps chunks that drifted into anonymous dirty RAM due to FSEvents updates.
+    func remapIfDrifted() {
+        guard !stopped, let s = session else { return }
+        let idx = index
+        queue.async {
+            s.remapIfDrifted { saved, mapped in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { [weak self] in
+                        if saved { IndexPool.shared.catalogChanged() }
+                        guard let self, self.index === idx, !self.stopped, mapped else { return }
+                        if self.hasVisibleClient {
+                            if self.table != nil { self.rebuildTable(idx) }
+                        } else {
+                            self.dropTable()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func setFocus(_ m: IndexManager, scope: String) {
@@ -180,7 +274,7 @@ final class SharedIndex {
     }
 
     private func notifyProgress() {
-        for c in clients.values { c.manager?.onProgress?() }
+        for c in clients.values where c.isVisible { c.manager?.onProgress?() }
     }
 
     // MARK: Start: load from disk, or walk
@@ -189,6 +283,7 @@ final class SharedIndex {
         let idx = FileIndex(root: root)
         index = idx
         table = nil
+        tableStale = false
         let token = CancelToken()
         cancel = token
         let store = IndexPool.shared.store
@@ -196,6 +291,7 @@ final class SharedIndex {
         // loaded index is current as of the id it was saved with.
         let s = UpdateSession(index: idx, options: options, store: store,
                               eventId: resume?.lastEventId ?? FSEventWatcher.currentEventId, focuses: focuses)
+        s.paused.withLock { $0 = !clients.isEmpty && !hasVisibleClient }
         session = s
         // Watch before reading the disk: anything that changes meanwhile is replayed afterwards.
         // For a saved index the stream starts at its event id, so what changed while YAF was not
@@ -237,12 +333,27 @@ final class SharedIndex {
         timer?.invalidate(); timer = nil
         if loaded { IndexPool.shared.noteLoaded() }
         notifyProgress()
-        rebuildTable(idx)
+        // When a fresh walk is about to be saved and mapped (~30ms), wait to build the table
+        // once on the mapped chunks instead of building it twice and doubling peak memory.
+        let store = IndexPool.shared.store
+        let willSave = !loaded && store != nil && idx.snapshot().entryCount >= (store?.minEntries ?? Int.max)
+        if !willSave {
+            if hasVisibleClient { rebuildTable(idx) } else { tableStale = true }
+        }
         let s = session
         queue.async {
-            s?.walkFinished(loaded: loaded) { result, saved in
+            s?.walkFinished(loaded: loaded) { result, saved, mapped in
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { [weak self] in self?.delivered(idx, [], false, result, saved) }
+                    MainActor.assumeIsolated { [weak self] in
+                        guard let self else { return }
+                        self.delivered(idx, [], false, result, saved)
+                        guard self.index === idx, !self.stopped else { return }
+                        if !self.hasVisibleClient {
+                            self.dropTable()
+                        } else if mapped || self.table == nil {
+                            self.rebuildTable(idx)
+                        }
+                    }
                 }
             }
         }
@@ -276,6 +387,10 @@ final class SharedIndex {
 
     /// Leading edge right away, then at most one trailing publish per interval.
     private func publish(_ idx: FileIndex) {
+        guard hasVisibleClient else {
+            tableStale = true
+            return
+        }
         let since = Date().timeIntervalSince(lastPublish)
         let interval = publishInterval
         if since >= interval {
@@ -289,6 +404,7 @@ final class SharedIndex {
                     guard let self else { return }
                     self.publishScheduled = false
                     guard self.index === idx, !self.stopped else { return }
+                    guard self.hasVisibleClient else { self.tableStale = true; return }
                     self.lastPublish = Date()
                     self.rebuildTable(idx)
                     self.notifyProgress()
@@ -302,6 +418,7 @@ final class SharedIndex {
     private func rebuildTable(_ idx: FileIndex) {
         if tableBuilding { tableDirty = true; return }
         tableBuilding = true
+        tableStale = false
         tableBuilds += 1
         let snap = idx.snapshot()
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -315,13 +432,18 @@ final class SharedIndex {
                     guard !self.stopped else { return }
                     let current = self.index
                     if current === idx {
-                        self.table = built
-                        self.notifyProgress()
+                        if self.hasVisibleClient {
+                            self.table = built
+                            self.notifyProgress()
+                        } else {
+                            self.table = nil
+                            self.tableStale = true
+                        }
                     }
                     // Replaced meanwhile (a restarted index finished while this one built): build now.
                     // Changed meanwhile: through the throttle, or a build longer than the interval
                     // would start the next one right away, again and again.
-                    if current !== idx, current.snapshot().complete {
+                    if current !== idx, current.snapshot().complete, self.hasVisibleClient {
                         self.rebuildTable(current)
                     } else if dirty {
                         self.publish(current)
@@ -360,6 +482,7 @@ final class SharedIndex {
         guard !stopped else { return }
         let s = session
         stopWork()
+        table = nil
         stopped = true
         queue.async {
             if s?.saveIfDirty() == true {
@@ -375,13 +498,14 @@ final class SharedIndex {
         session?.cancelled.withLock { $0 = true }
         session = nil
         tableDirty = false
+        tableStale = false
         publishScheduled = false
         lastPublish = .distantPast
     }
 }
 
-/// State for one index's updates. Everything except `focuses` / `cancelled` is touched only on
-/// the SharedIndex's serial queue.
+/// State for one index's updates. Everything except `focuses` / `cancelled` / `paused` is touched
+/// only on the SharedIndex's serial queue.
 private final class UpdateSession: @unchecked Sendable {
     let index: FileIndex
     let options: WalkOptions
@@ -389,15 +513,21 @@ private final class UpdateSession: @unchecked Sendable {
     private var updater: IndexUpdater?
     private var pending: [IndexChange] = []
     private var walkDone = false
+    /// Coalesced changes buffered while no window showing this index is visible.
+    private var pausedChanges: [String: Bool] = [:]
+    private var pausedEventId: UInt64 = 0
     /// Every FSEvents change up to this id is in the index (saved with it, to resume from).
     private var eventId: UInt64
     /// Highest id among the events held in `pending`.
     private var pendingEventId: UInt64 = 0
     /// Differs from what is on disk.
     private var dirty = false
+    /// How many mutating updates ran since the chunks were last mapped from disk.
+    private var dirtyUpdates = 0
     /// Window → NFC scope of the folder it shows ("" = root).
     let focuses: Mutex<[ObjectIdentifier: String]>
     let cancelled = Mutex(false)
+    let paused = Mutex(false)
 
     init(index: FileIndex, options: WalkOptions, store: IndexStore?, eventId: UInt64, focuses: [ObjectIdentifier: String]) {
         self.index = index; self.options = options; self.store = store; self.eventId = eventId
@@ -423,13 +553,50 @@ private final class UpdateSession: @unchecked Sendable {
             if !hit.isEmpty { deliver(hit, false, nil, false) }
             return
         }
+        // No visible window is watching this index: coalesce events without touching the disk
+        // or dirtying mmap'd chunks until a window comes back on screen.
+        if paused.withLock({ $0 }) {
+            for c in changes {
+                if pausedChanges[""] == true { break }
+                if c.relPath.isEmpty && c.recursive {
+                    pausedChanges = ["": true]
+                    break
+                }
+                pausedChanges[c.relPath] = (pausedChanges[c.relPath] ?? false) || c.recursive
+                if pausedChanges.count > 2048 {
+                    pausedChanges = ["": true]
+                    break
+                }
+            }
+            pausedEventId = max(pausedEventId, batch.lastEventId)
+            if !hit.isEmpty { deliver(hit, false, nil, false) }
+            return
+        }
         let result = run(changes)
         eventId = max(eventId, batch.lastEventId)
-        if result?.changed == true { dirty = true }
+        if result?.changed == true { dirty = true; dirtyUpdates += 1 }
         if result != nil || !hit.isEmpty { deliver(hit, false, result, false) }
     }
 
-    func walkFinished(loaded: Bool, deliver: (IndexUpdateResult?, _ saved: Bool) -> Void) {
+    func flushPaused(deliver: (IndexUpdateResult?) -> Void) {
+        guard walkDone, !cancelled.withLock({ $0 }) else { deliver(nil); return }
+        guard !pausedChanges.isEmpty else {
+            eventId = max(eventId, pausedEventId)
+            pausedEventId = 0
+            deliver(nil)
+            return
+        }
+        let changes = pausedChanges.map { IndexChange(relPath: $0.key, recursive: $0.value) }
+        pausedChanges.removeAll(keepingCapacity: false)
+        let eid = pausedEventId
+        pausedEventId = 0
+        let result = run(changes)
+        eventId = max(eventId, eid)
+        if result?.changed == true { dirty = true; dirtyUpdates += 1 }
+        deliver(result)
+    }
+
+    func walkFinished(loaded: Bool, deliver: (IndexUpdateResult?, _ saved: Bool, _ mapped: Bool) -> Void) {
         guard !walkDone, !cancelled.withLock({ $0 }) else { return }
         walkDone = true
         updater = IndexUpdater(index: index, options: options)
@@ -442,15 +609,36 @@ private final class UpdateSession: @unchecked Sendable {
         // lets go of it or the app quits: the copy on disk is only further behind, never wrong
         // (the next launch replays from its event id), and each save rewrites the whole file.
         let saved = !loaded && saveIfDirty()
-        if result != nil || saved { deliver(result, saved) }
+        // Read the saved copy back, mapped: the walk's chunks can leave memory (as after a load).
+        var mapped = false
+        if saved, let store, let chunks = store.load(root: index.root, options: options)?.chunks {
+            mapped = updater?.useSaved(chunks) ?? false
+            if mapped { dirtyUpdates = 0 }
+        }
+        deliver(result, saved, mapped)
     }
 
     func apply(_ changes: [IndexChange], deliver: (IndexUpdateResult?) -> Void) {
         guard !cancelled.withLock({ $0 }) else { return }
         guard walkDone else { pending += changes; return }
         let result = run(changes)
-        if result?.changed == true { dirty = true }
+        if result?.changed == true { dirty = true; dirtyUpdates += 1 }
         deliver(result)
+    }
+
+    /// Saves and swaps back to clean mapped pages once enough chunks have been dirtied by updates.
+    func remapIfDrifted(minUpdates: Int = 16, deliver: (_ saved: Bool, _ mapped: Bool) -> Void) {
+        guard walkDone, !cancelled.withLock({ $0 }), dirty, dirtyUpdates >= minUpdates, let store else {
+            deliver(false, false)
+            return
+        }
+        guard saveIfDirty() else { deliver(false, false); return }
+        var mapped = false
+        if let chunks = store.load(root: index.root, options: options)?.chunks {
+            mapped = updater?.useSaved(chunks) ?? false
+        }
+        if mapped { dirtyUpdates = 0 }
+        deliver(true, mapped)
     }
 
     /// Writes the index and the event id it is current as of. Runs on the update queue, so the

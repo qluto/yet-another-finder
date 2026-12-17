@@ -89,42 +89,67 @@ func bonus(prev: CharClass, cur: CharClass) -> Int32 {
     }
 }
 
+/// How the matcher reads text bytes: as they are, or with ASCII folded to lower case. The index
+/// stores each path once, as on disk; a case-insensitive query folds while it reads.
+protocol ByteFold { static func fold(_ b: UInt8) -> UInt8 }
+enum AsStored: ByteFold {
+    @inline(__always) static func fold(_ b: UInt8) -> UInt8 { b }
+}
+enum ASCIILower: ByteFold {
+    @inline(__always) static func fold(_ b: UInt8) -> UInt8 { b &- 65 < 26 ? b | 0x20 : b }
+}
+
 public enum FuzzyMatcher {
-    /// Scores `text[start..<end]`. Returns nil when any term does not match.
+    /// Scores `text[start..<end]`, already folded the way the query expects (lower case unless
+    /// `q.caseSensitive`). Returns nil when any term does not match.
     @inline(__always)
     public static func score(_ q: FuzzyQuery, text: UnsafeBufferPointer<UInt8>, start: Int, end: Int, baseOffset: Int) -> Int32? {
+        score(q, text, start, end, baseOffset, AsStored.self)
+    }
+
+    @inline(__always)
+    static func score<F: ByteFold>(_ q: FuzzyQuery, _ text: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ baseOffset: Int, _ f: F.Type) -> Int32? {
         var total: Int32 = 0
         for term in q.terms {
-            guard let s = scoreTerm(term, text, start, end, baseOffset) else { return nil }
+            guard let s = scoreTerm(term, text, start, end, baseOffset, f) else { return nil }
             total += s
         }
         return total
     }
 
     @inline(__always)
-    static func unitMatches(_ u: [UInt8], _ t: UnsafeBufferPointer<UInt8>, _ pos: Int, _ end: Int) -> Bool {
+    static func unitMatches<F: ByteFold>(_ u: [UInt8], _ t: UnsafeBufferPointer<UInt8>, _ pos: Int, _ end: Int, _: F.Type) -> Bool {
         let n = u.count
-        if n == 1 { return t[pos] == u[0] }
+        if n == 1 { return F.fold(t[pos]) == u[0] }
+        // Several bytes = one non-ASCII scalar: nothing to fold.
         if pos + n > end { return false }
         for k in 0..<n where t[pos + k] != u[k] { return false }
         return true
     }
 
-    static func scoreTerm(_ term: FuzzyQuery.Term, _ t: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ baseOffset: Int) -> Int32? {
+    static func scoreTerm<F: ByteFold>(_ term: FuzzyQuery.Term, _ t: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ baseOffset: Int, _ f: F.Type) -> Int32? {
         if term.units.isEmpty { return 0 }
-        return bestWindow(term.units, t, start, end, baseOffset)?.score
+        return bestWindow(term.units, t, start, end, baseOffset, f)?.score
     }
 
     /// Picks the best-scoring alignment among a few candidates: the tightest window
     /// (fzf v1) plus greedy alignments starting at word boundaries, so "yaf" prefers
     /// `Sources/YAF/` or `yet-another-finder` over letters scattered in a basename.
     /// Bounded work (≤ 8 candidates) keeps it O(n) per path.
-    static func bestWindow(_ units: [[UInt8]], _ t: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ baseOffset: Int) -> (start: Int, score: Int32)? {
-        // 1) forward: earliest position where the whole subsequence completes.
+    static func bestWindow<F: ByteFold>(_ units: [[UInt8]], _ t: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ baseOffset: Int, _ f: F.Type) -> (start: Int, score: Int32)? {
+        // 1) forward: earliest position where the whole subsequence completes. Most paths fail
+        //    here, so the unit being looked for is kept in locals (first byte, length).
         var pos = start
         var ui = 0
-        while pos < end && ui < units.count {
-            if unitMatches(units[ui], t, pos, end) { pos += units[ui].count; ui += 1 } else { pos += 1 }
+        var lead = units[0][0], n = units[0].count
+        while pos < end {
+            if F.fold(t[pos]) == lead && (n == 1 || unitMatches(units[ui], t, pos, end, f)) {
+                pos += n; ui += 1
+                if ui == units.count { break }
+                lead = units[ui][0]; n = units[ui].count
+            } else {
+                pos += 1
+            }
         }
         if ui < units.count { return nil }
         let matchEnd = pos
@@ -134,7 +159,7 @@ public enum FuzzyMatcher {
         var windowStart = bpos
         while bpos >= start && ui >= 0 {
             let u = units[ui]
-            if bpos + u.count <= matchEnd && unitMatches(u, t, bpos, matchEnd) {
+            if bpos + u.count <= matchEnd && unitMatches(u, t, bpos, matchEnd, f) {
                 windowStart = bpos
                 ui -= 1
                 if ui >= 0 { bpos -= units[ui].count } else { break }
@@ -142,18 +167,18 @@ public enum FuzzyMatcher {
                 bpos -= 1
             }
         }
-        var best = (start: windowStart, score: alignedScore(units, t, start, end, baseOffset, from: windowStart)!)
+        var best = (start: windowStart, score: alignedScore(units, t, start, end, baseOffset, from: windowStart, f)!)
         // 3) boundary-anchored alternatives.
         let first = units[0]
         var tried = 0
         var p = start
         let lastStart = end - units.reduce(0) { $0 + $1.count }
         while p <= lastStart && tried < 8 {
-            if p != windowStart && unitMatches(first, t, p, end) {
-                let prev: CharClass = p == start ? .slash : charClass(t[p - 1])
-                if bonus(prev: prev, cur: charClass(t[p])) >= Score.bonusCamel {
+            if p != windowStart && unitMatches(first, t, p, end, f) {
+                let prev: CharClass = p == start ? .slash : charClass(F.fold(t[p - 1]))
+                if bonus(prev: prev, cur: charClass(F.fold(t[p]))) >= Score.bonusCamel {
                     tried += 1
-                    if let sc = alignedScore(units, t, start, end, baseOffset, from: p), sc > best.score {
+                    if let sc = alignedScore(units, t, start, end, baseOffset, from: p, f), sc > best.score {
                         best = (p, sc)
                     }
                 }
@@ -164,18 +189,18 @@ public enum FuzzyMatcher {
     }
 
     /// Greedy left-to-right alignment from `from`; nil if the term doesn't fit.
-    static func alignedScore(_ units: [[UInt8]], _ t: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ baseOffset: Int, from: Int) -> Int32? {
+    static func alignedScore<F: ByteFold>(_ units: [[UInt8]], _ t: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ baseOffset: Int, from: Int, _ f: F.Type) -> Int32? {
         var score: Int32 = 0
         var inGap = false
         var consecutive = 0
         var firstBonus: Int32 = 0
-        var prevClass: CharClass = from == start ? .slash : charClass(t[from - 1])
+        var prevClass: CharClass = from == start ? .slash : charClass(F.fold(t[from - 1]))
         var pos = from
         var ui = 0
         while pos < end && ui < units.count {
             let u = units[ui]
-            if unitMatches(u, t, pos, end) {
-                let cls = charClass(t[pos])
+            if unitMatches(u, t, pos, end, f) {
+                let cls = charClass(F.fold(t[pos]))
                 var b = bonus(prev: prevClass, cur: cls)
                 if consecutive == 0 {
                     firstBonus = b
@@ -186,7 +211,7 @@ public enum FuzzyMatcher {
                 score += Score.match + (ui == 0 ? b * 2 : b)
                 consecutive += 1
                 inGap = false
-                prevClass = charClass(t[pos + u.count - 1])
+                prevClass = charClass(F.fold(t[pos + u.count - 1]))
                 pos += u.count
                 ui += 1
             } else {
@@ -195,7 +220,7 @@ public enum FuzzyMatcher {
                 inGap = true
                 consecutive = 0
                 firstBonus = 0
-                prevClass = charClass(t[pos])
+                prevClass = charClass(F.fold(t[pos]))
                 pos += 1
             }
         }
@@ -211,11 +236,11 @@ extension FuzzyMatcher {
         var ranges: [Range<Int>] = []
         for term in q.terms where !term.units.isEmpty {
             let units = term.units
-            guard let w = bestWindow(units, text, start, end, baseOffset) else { return [] }
+            guard let w = bestWindow(units, text, start, end, baseOffset, AsStored.self) else { return [] }
             var pos = w.start, ui = 0
             while pos < end && ui < units.count {
                 let u = units[ui]
-                if unitMatches(u, text, pos, end) {
+                if unitMatches(u, text, pos, end, AsStored.self) {
                     ranges.append((pos - start)..<(pos - start + u.count))
                     pos += u.count; ui += 1
                 } else { pos += 1 }

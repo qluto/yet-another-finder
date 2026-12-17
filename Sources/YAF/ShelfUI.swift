@@ -218,7 +218,7 @@ final class ShelfBar: NSView, NSDraggingSource {
         let shown = shelf.items.suffix(8)
         icons.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for item in shown {
-            let img = iconCache[item.path] ?? NSWorkspace.shared.icon(forFile: item.path)
+            let img = iconCache[item.path] ?? FileIcons.smallCopy(NSWorkspace.shared.icon(forFile: item.path), pointSize: 30)
             iconCache[item.path] = img
             let v = NSImageView(image: img)
             v.imageScaling = .scaleProportionallyUpOrDown
@@ -226,7 +226,7 @@ final class ShelfBar: NSView, NSDraggingSource {
             v.heightAnchor.constraint(equalToConstant: 30).isActive = true
             icons.addArrangedSubview(v)
         }
-        if iconCache.count > 200 { iconCache = iconCache.filter { k, _ in shelf.contains(k) } }
+        if iconCache.count > 64 { iconCache = iconCache.filter { k, _ in shelf.contains(k) } }
         progress.isHidden = true
         detail.textColor = .secondaryLabelColor
         // Only the plain shelf view invites a drag; prompts are about something else.

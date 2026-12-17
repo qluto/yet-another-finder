@@ -3,8 +3,10 @@ import YAFCore
 
 @MainActor
 enum Thumbnails {
-    /// One pipeline per app: the memory cache and disk cache are shared across windows.
-    static let shared = ThumbnailService()
+    /// One pipeline per app: the memory cache and disk cache are shared across windows. The
+    /// memory tier holds a few screenfuls of tiles (~240 KB each); the disk tier refills it fast
+    /// (and the memory tier is cleared automatically when the app goes idle).
+    static let shared = ThumbnailService(memoryLimitBytes: 48 << 20)
 }
 
 /// Collection view that never takes keyboard focus away from the file list.
@@ -78,6 +80,19 @@ final class TileGridView: NSView {
             grid.scroll(.zero)
         }
         updateHeader()
+    }
+
+    /// Cancels pending loads and releases tile images when detached from the preview pane.
+    func clearContent() {
+        refreshWork?.cancel()
+        refreshWork = nil
+        for (_, ticket) in prefetchTickets { ticket.cancel() }
+        prefetchTickets.removeAll()
+        highlighted = nil
+        if !items.isEmpty {
+            items = []
+            grid.reloadData()
+        }
     }
 
     /// Keeps the grid in step with the list cursor when browsing the folder shown here.

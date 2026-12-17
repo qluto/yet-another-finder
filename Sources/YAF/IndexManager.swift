@@ -13,6 +13,8 @@ final class IndexManager {
     private var shared: SharedIndex?
     /// Closed window: never start walking or watching again (a late paste callback may navigate).
     private var isShutDown = false
+    /// Whether the owning window is currently visible (true by default for headless tests).
+    private var visible = true
 
     /// Index content changed (walk progress, or an update was applied).
     var onProgress: (() -> Void)?
@@ -36,12 +38,18 @@ final class IndexManager {
         if next !== shared {
             let previous = shared
             shared = next
-            next.add(self)          // before leaving the old one: it may be the same tree's parent
+            next.add(self, visible: visible) // before leaving the old one: it may be the same tree's parent
             previous?.remove(self)
         }
         let scope = Self.scope(of: path, under: next.root) ?? ""
         next.setFocus(self, scope: scope)
         return scope
+    }
+
+    func setVisible(_ isVisible: Bool) {
+        guard !isShutDown, visible != isVisible else { return }
+        visible = isVisible
+        shared?.setVisible(self, isVisible)
     }
 
     /// YAF changed files itself: patch those folders in now instead of waiting for FSEvents

@@ -88,9 +88,113 @@ if let i = CommandLine.arguments.firstIndex(of: "--table"), CommandLine.argument
                 && Set(fast.children.map(key)) == Set(full.children.map(key))
                 && Set(fast.kinds.map { "\($0.kind)|\($0.files)|\($0.bytes)" }) == Set(full.kinds.map { "\($0.kind)|\($0.files)|\($0.bytes)" })
                 && fast.recent.map(\.mtime) == full.recent.map(\.mtime)
-            if !same { mismatches += 1; if mismatches <= 3 { print("  differs: \(scope.isEmpty ? "(root)" : scope)") } }
+            if !same {
+                mismatches += 1
+                if mismatches <= 3 {
+                    let fc = Set(fast.children.map(key)), uc = Set(full.children.map(key))
+                    print("  differs: \(scope.isEmpty ? "(root)" : scope) totals=\(fast.fileCount == full.fileCount && fast.dirCount == full.dirCount && fast.totalBytes == full.totalBytes) children=\(fc == uc) kinds=\(Set(fast.kinds.map { "\($0.kind)|\($0.files)|\($0.bytes)" }) == Set(full.kinds.map { "\($0.kind)|\($0.files)|\($0.bytes)" })) recent=\(fast.recent.map(\.mtime) == full.recent.map(\.mtime))")
+                    if fc != uc { print("    fast-full:", fc.subtracting(uc).prefix(3), "full-fast:", uc.subtracting(fc).prefix(3)) }
+                }
+            }
         }
         print("  checked \(checked.count) folders against the full scan: \(mismatches) differ")
+    }
+    exit(0)
+}
+if let i = CommandLine.arguments.firstIndex(of: "--save-index"), CommandLine.arguments.count > i + 2 {
+    // yaf-bench --save-index <root> <store dir> [--hidden]: walk and save, as the app would (for --mem / --table).
+    let root = (CommandLine.arguments[i + 1] as NSString).expandingTildeInPath
+    let opts = WalkOptions(includeHidden: CommandLine.arguments.contains("--hidden"))
+    let index = FileIndex(root: root)
+    ParallelWalker.walk(index: index, options: opts)
+    let store = IndexStore(directory: URL(fileURLWithPath: CommandLine.arguments[i + 2]), minEntries: 0)
+    let ok = store.save(index.snapshot(), root: root, options: opts, lastEventId: FSEventWatcher.currentEventId)
+    print("\(root): \(index.snapshot().entryCount) entries, saved: \(ok)")
+    exit(ok ? 0 : 1)
+}
+if let i = CommandLine.arguments.firstIndex(of: "--mem"), CommandLine.arguments.count > i + 1 {
+    // yaf-bench --mem <store dir> [--walk <dir>]: memory per entry of each saved index and of what
+    // is built from it (folder table, updater). Point it at a COPY of the cache.
+    func footprint() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        _ = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        return Double(info.phys_footprint) / 1e6
+    }
+    func report(_ label: String, _ snap: FileIndex.Snapshot) {
+        var used = 0
+        for c in snap.chunks {
+            used += c.bytes.count + c.starts.count * 4 + c.baseOffsets.count * 2 + c.count * 17
+        }
+        let pathBytes = snap.chunks.reduce(0) { $0 + $1.bytes.count }
+        let n = Double(max(snap.entryCount, 1))
+        print(String(format: "%@: %d entries, %d chunks, path %.0f B/entry; chunks hold %.0f MB (%.0f B/entry)",
+                     label, snap.entryCount, snap.chunks.count, Double(pathBytes) / n, Double(used) / 1e6, Double(used) / n))
+    }
+    let store = IndexStore(directory: URL(fileURLWithPath: CommandLine.arguments[i + 1]), minEntries: 0)
+    for h in store.catalog().sorted(by: { $0.entryCount < $1.entryCount }) {
+        guard let opts = [WalkOptions(includeHidden: false), WalkOptions(includeHidden: true)].first(where: { $0.key == h.optionsKey }) else { continue }
+        autoreleasepool {
+            let f0 = footprint()
+            let index = FileIndex(root: h.root)
+            guard store.restore(into: index, options: opts) != nil else { return }
+            let f1 = footprint()
+            let snap = index.snapshot()
+            report("\(h.root) (\(opts.includeHidden ? "hidden" : "visible"))", snap)
+            let table = FolderTable.build(snap)
+            let f2 = footprint()
+            let updater = IndexUpdater(index: index, options: opts)
+            let f3 = footprint()
+            let n = Double(snap.entryCount)
+            print(String(format: "  footprint: loaded +%.0f MB (%.0f B/entry), folder table +%.0f MB (%d folders), updater +%.0f MB, total %.0f B/entry",
+                         f1 - f0, (f1 - f0) * 1e6 / n, f2 - f1, table?.folderCount ?? 0, f3 - f2, (f3 - f0) * 1e6 / n))
+            // Full search (no refinement), best of 5: guards the matcher's speed.
+            var line = "  search:"
+            for q in ["s", "swift", "readme", "main.swift", "pkgjson", "src comp", "README", "ext:md note"] {
+                let s = SearchSession(limit: 500)
+                var best = Double.infinity, hits = 0
+                for _ in 0..<5 { s.reset(); let r = s.search(FuzzyQuery(q), in: snap); best = min(best, r.elapsed); hits = r.total }
+                line += String(format: " %@ %.1fms(%d)", q, best * 1000, hits)
+            }
+            print(line)
+            withExtendedLifetime((table, updater)) {}
+        }
+    }
+    if let w = CommandLine.arguments.firstIndex(of: "--walk"), CommandLine.arguments.count > w + 1 {
+        let root = (CommandLine.arguments[w + 1] as NSString).expandingTildeInPath
+        let f0 = footprint()
+        let index = FileIndex(root: root)
+        ParallelWalker.walk(index: index)
+        let f1 = footprint()
+        let snap = index.snapshot()
+        report("walk \(root)", snap)
+        let n = Double(max(snap.entryCount, 1))
+        print(String(format: "  footprint: walked +%.1f MB (%.0f B/entry)", f1 - f0, (f1 - f0) * 1e6 / n))
+        var table: FolderTable? = FolderTable.build(snap)
+        let ft = footprint()
+        let fCount = table?.folderCount ?? 0
+        print(String(format: "  folder table: +%.1f MB (%d folders, %.0f B/folder, %.0f ms)",
+                     ft - f1, fCount, (ft - f1) * 1e6 / Double(max(fCount, 1)), (table?.buildSeconds ?? 0) * 1000))
+        table = nil
+        let ftDrop = footprint()
+        print(String(format: "  folder table dropped: %+.1f MB (back to %.1f MB)", ftDrop - ft, ftDrop - f0))
+        let opts = WalkOptions()
+        let updater = IndexUpdater(index: index, options: opts)
+        let fu = footprint()
+        print(String(format: "  updater: +%.1f MB (%.0f B/folder)", fu - ftDrop, (fu - ftDrop) * 1e6 / Double(max(fCount, 1))))
+        // As the app does after a fresh walk: save, then use the mapped copy instead.
+        let tmp = IndexStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent("yaf-bench-mem-\(UUID().uuidString)"), minEntries: 0)
+        defer { try? FileManager.default.removeItem(at: tmp.directory) }
+        if let updater,
+           tmp.save(index.snapshot(), root: root, options: opts, lastEventId: FSEventWatcher.currentEventId),
+           let mapped = tmp.load(root: root, options: opts)?.chunks {
+            let swapped = updater.useSaved(mapped)
+            let f2 = footprint()
+            print(String(format: "  switching to the saved copy (%@) %+.1f MB", swapped ? "ok" : "refused", f2 - fu))
+        }
+        withExtendedLifetime(updater) {}
     }
     exit(0)
 }
@@ -167,7 +271,7 @@ print("--- search (index built with getattrlistbulk ×N) ---")
 let index = FileIndex(root: root)
 ParallelWalker.walk(index: index, options: WalkOptions(includeHidden: hidden))
 let snap = index.snapshot()
-let bytes = snap.chunks.reduce(0) { $0 + $1.bytes.count * 2 + $1.count * 27 }
+let bytes = snap.chunks.reduce(0) { $0 + $1.bytes.count + $1.count * 27 }
 print(String(format: "index: %d entries, %d chunks, ~%.1f MB", snap.entryCount, snap.chunks.count, Double(bytes) / 1e6))
 
 let session = SearchSession(limit: 500)

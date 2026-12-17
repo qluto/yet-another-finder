@@ -161,6 +161,11 @@ public enum ParallelWalker {
         DispatchQueue.concurrentPerform(iterations: rules.options.threads) { _ in
             var builder = ChunkBuilder()
             var subdirs: [WalkItem] = []
+            // Reuse one buffer per worker thread across all directories instead of malloc/free per folder.
+            let bulkBuf = (lister is BulkLister)
+                ? UnsafeMutableRawPointer.allocate(byteCount: BulkLister.walkBufferSize, alignment: 16)
+                : nil
+            defer { bulkBuf?.deallocate() }
             while true {
                 q.cond.lock()
                 while q.stack.isEmpty && q.active > 0 && !q.stopped { q.cond.wait() }
@@ -178,7 +183,7 @@ public enum ParallelWalker {
                     break
                 }
 
-                _ = list(item, rules: rules, lister: lister, into: &builder) { subdirs.append($0) }
+                _ = list(item, rules: rules, lister: lister, bulkBuffer: bulkBuf, into: &builder) { subdirs.append($0) }
                 if builder.count >= ChunkBuilder.capacity, let c = builder.take() { total.add(c.count, ordering: .relaxed); emit(c) }
 
                 q.cond.lock()
@@ -196,8 +201,10 @@ public enum ParallelWalker {
     /// Lists one directory into `builder` (all of it, never split) and reports the subdirectories
     /// to descend into. Returns 0 or an errno.
     static func list(_ item: WalkItem, rules: EntryRules, lister: some DirectoryLister,
+                     bulkBuffer: UnsafeMutableRawPointer? = nil,
                      into builder: inout ChunkBuilder, subdir: (WalkItem) -> Void) -> Int32 {
-        lister.forEachEntry(inDirectory: item.absPath.isEmpty ? "/" : item.absPath) { e in
+        let dirPath = item.absPath.isEmpty ? "/" : item.absPath
+        func handle(_ e: borrowing RawEntry) {
             guard let (f, descend) = rules.classify(e) else { return }
             if descend {
                 let name = EntryRules.nfc(e.name)
@@ -206,5 +213,9 @@ public enum ParallelWalker {
             }
             builder.append(dirPrefix: item.relPath, name: e.name, size: e.size, mtime: e.mtime, flags: f)
         }
+        if let bulkBuffer, let bulk = lister as? BulkLister {
+            return bulk.forEachEntry(inDirectory: dirPath, buffer: bulkBuffer, bufferSize: BulkLister.walkBufferSize, handle)
+        }
+        return lister.forEachEntry(inDirectory: dirPath, handle)
     }
 }

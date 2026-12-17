@@ -91,7 +91,7 @@ public struct QueryFilter: Sendable, Equatable {
     }
 
     /// - Parameters:
-    ///   - name: the entry's basename, ASCII-lower-cased (as stored in `IndexChunk.lower`).
+    ///   - name: the entry's basename as stored (NFC; extensions are compared without case).
     @inline(__always)
     func matches(name: UnsafeBufferPointer<UInt8>.SubSequence, isFolder: Bool, isPackage: Bool,
                  size: Int64, mtime: Int64, now: Int64) -> Bool {
@@ -108,7 +108,7 @@ public struct QueryFilter: Sendable, Equatable {
             guard let dot = name.lastIndex(of: UInt8(ascii: ".")), dot > name.startIndex else {
                 return exts.isEmpty && (kinds.contains(.other) || (isPackage && kinds.contains(.app)))
             }
-            let ext = name[(dot + 1)...]
+            let ext = name[(dot + 1)...].lazy.map(ASCIILower.fold)
             if !exts.isEmpty && !exts.contains(where: { $0.elementsEqual(ext) }) { return false }
             if !kinds.isEmpty {
                 let k = FileKind.classify(ext: String(decoding: ext, as: UTF8.self), isPackage: isPackage)
@@ -144,8 +144,8 @@ extension FuzzyMatcher {
     /// Whether a listed item passes the query's terms (against its name) and filters.
     public static func matches(_ q: FuzzyQuery, item: FileItem) -> Bool {
         if !q.filter.isEmpty {
-            let lower = Array(item.name.precomposedStringWithCanonicalMapping.utf8).map { ($0 >= 65 && $0 <= 90) ? $0 | 0x20 : $0 }
-            let ok = lower.withUnsafeBufferPointer {
+            let name = Array(item.name.precomposedStringWithCanonicalMapping.utf8)
+            let ok = name.withUnsafeBufferPointer {
                 q.filter.matches(name: $0[...], isFolder: item.isDirectory && !item.isPackage, isPackage: item.isPackage,
                                  size: item.size, mtime: item.mtime, now: q.now)
             }

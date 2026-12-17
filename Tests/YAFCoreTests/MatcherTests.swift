@@ -115,6 +115,38 @@ func score(_ q: String, _ path: String) -> Int32? {
         #expect(r.total == SearchSession(limit: 50).search(FuzzyQuery("s"), in: b.snapshot()).total)
     }
 
+    /// The index keeps paths as on disk (no lower-cased copy): a case-insensitive search folds
+    /// while it reads, and must score exactly like matching an already lower-cased path.
+    @Test func foldingWhileReadingEqualsLowerCasedText() {
+        let paths = ["Sources/YAF/BrowserWindowController.swift", "Docs/README.md", "IMG_0042.JPG", "a/B/c/D-e_F.Txt",
+                     "資料/がいよう.TXT", "Library/Caches/com.Apple.X", "[x]/@at/`tick`/{b}", "Icon\r"]
+        let queries = ["yaf", "bwc", "readme", "img", "jpg", "dfe", "がい txt", "lib cache apple", "@", "`", "[", "{", "icon"]
+        for p in paths {
+            let raw = Array(p.utf8)
+            let base = (raw.lastIndex(of: UInt8(ascii: "/")).map { $0 + 1 }) ?? 0
+            for q in queries {
+                let query = FuzzyQuery(q)
+                #expect(!query.caseSensitive)
+                let folded = raw.withUnsafeBufferPointer { FuzzyMatcher.score(query, $0, 0, raw.count, base, ASCIILower.self) }
+                #expect(folded == score(q, p), "\(q) in \(p)")
+            }
+        }
+    }
+
+    @Test func searchIgnoresCaseUnlessTheQueryHasUpperCase() throws {
+        let root = try makeTree(["Docs/README.md", "notes/readme.txt", "Photos/IMG_0001.JPG", "Photos/img_0002.jpg"])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let index = FileIndex(root: root)
+        ParallelWalker.walk(index: index)
+        let snap = index.snapshot()
+        func found(_ q: String) -> Set<String> { Set(paths(SearchSession(limit: 50).search(FuzzyQuery(q), in: snap), snap)) }
+        #expect(found("readme") == ["Docs/README.md", "notes/readme.txt"])
+        #expect(found("README") == ["Docs/README.md"])
+        #expect(found("ext:jpg") == ["Photos/IMG_0001.JPG", "Photos/img_0002.jpg"])
+        #expect(found("ext:JPG img") == ["Photos/IMG_0001.JPG", "Photos/img_0002.jpg"])
+        #expect(found("kind:image") == ["Photos/IMG_0001.JPG", "Photos/img_0002.jpg"])
+    }
+
     @Test func scopeRestrictsAndRelativizes() throws {
         let (index, root) = try buildIndex()
         defer { try? FileManager.default.removeItem(atPath: root) }

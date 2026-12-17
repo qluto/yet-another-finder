@@ -71,30 +71,55 @@ final class PreviewPane: NSView {
     /// item on a deactivated view aborts the process. So a view lives for exactly one stretch on
     /// screen: created when file preview starts, closed and dropped when the pane switches away.
     private var ql: PassiveQLView?
-    private lazy var vizHost: NSHostingView<VizView> = {
+    private var _vizHost: NSHostingView<VizView>?
+    private var vizHost: NSHostingView<VizView> {
+        if let h = _vizHost { return h }
         let h = NSHostingView(rootView: VizView(model: vizModel))
         // The pane's width belongs to the split view, not to whatever text the panel shows.
         h.sizingOptions = []
+        _vizHost = h
         return h
-    }()
-    lazy var tileGrid = TileGridView(frame: bounds)
+    }
+    private var _tileGrid: TileGridView?
+    var tileGrid: TileGridView {
+        if let v = _tileGrid { return v }
+        let v = TileGridView(frame: bounds)
+        _tileGrid = v
+        return v
+    }
     let overviewModel = OverviewModel()
-    private lazy var overviewHost: NSHostingView<OverviewView> = {
+    private var _overviewHost: NSHostingView<OverviewView>?
+    private var overviewHost: NSHostingView<OverviewView> {
+        if let h = _overviewHost { return h }
         let h = NSHostingView(rootView: OverviewView(model: overviewModel))
         h.sizingOptions = [] // never let content push the pane width
+        _overviewHost = h
         return h
-    }()
-    lazy var textPreview = TextPreviewView(frame: bounds)
+    }
+    private var _textPreview: TextPreviewView?
+    var textPreview: TextPreviewView {
+        if let v = _textPreview { return v }
+        let v = TextPreviewView(frame: bounds)
+        v.onForceRender = onForceTextRender
+        _textPreview = v
+        return v
+    }
+    var onForceTextRender: (() -> Void)? {
+        didSet { _textPreview?.onForceRender = onForceTextRender }
+    }
     /// Images next to the one being shown, decoded ahead so j/k lands on a ready image.
     var imageNeighbors: [URL] = []
-    lazy var imagePreview: ImagePreviewView = {
+    private var _imagePreview: ImagePreviewView?
+    var imagePreview: ImagePreviewView {
+        if let v = _imagePreview { return v }
         let v = ImagePreviewView(frame: bounds)
         v.onFailure = { [weak self] url in // undecodable: let Quick Look try
             guard let self, self.content == .image(url) else { return }
             self.show(.file(url))
         }
+        _imagePreview = v
         return v
-    }()
+    }
     private let messageLabel: NSTextField = {
         let l = NSTextField(wrappingLabelWithString: "")
         l.alignment = .center
@@ -104,6 +129,23 @@ final class PreviewPane: NSView {
         return l
     }()
     private(set) var content: Content = .none
+
+    func refreshLabelsIfLoaded() {
+        _textPreview?.refreshLabels()
+        _tileGrid?.updateHeader()
+    }
+
+    func teardown() {
+        if let v = ql { v.close(); ql = nil }
+        _imagePreview?.clearContent()
+        _textPreview?.clearContent()
+        _tileGrid?.clearContent()
+        overviewModel.clear()
+        vizModel.stats = nil
+        imageNeighbors = []
+        card.subviews.forEach { $0.removeFromSuperview() }
+        content = .none
+    }
 
     func show(_ new: Content) {
         guard new != content else { return }
@@ -148,6 +190,12 @@ final class PreviewPane: NSView {
             v.close()
             ql = nil
         }
+        // Drop heavy retained buffers from preview views that are no longer on screen.
+        if let v = _imagePreview, target !== v { v.clearContent(); imageNeighbors = [] }
+        if let v = _textPreview, target !== v { v.clearContent() }
+        if let v = _tileGrid, target !== v { v.clearContent() }
+        if let v = _overviewHost, target !== v { overviewModel.clear() }
+        if let v = _vizHost, target !== v { vizModel.stats = nil }
         card.subviews.forEach { $0.removeFromSuperview() }
         target.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(target)

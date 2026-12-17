@@ -8,6 +8,18 @@ import YAFCore
 @MainActor
 enum FileIcons {
     private static var cache: [String: NSImage] = [:]
+    private static var appCache: [String: NSImage] = [:]
+    private static let maxAppIcons = 128
+
+    /// Renders a potentially huge multi-resolution `.icns` icon down to a compact 16pt bitmap
+    /// so browsing `/Applications` does not retain 1024px representations in memory.
+    static func smallCopy(_ src: NSImage, pointSize: CGFloat = 16) -> NSImage {
+        let size = NSSize(width: pointSize, height: pointSize)
+        return NSImage(size: size, flipped: false) { rect in
+            src.draw(in: rect)
+            return true
+        }
+    }
 
     /// Extension → SF Symbol. Anything unlisted falls back to the symbol of its kind.
     static let symbolByExt: [String: String] = {
@@ -47,8 +59,14 @@ enum FileIcons {
     }
 
     static func icon(for item: FileItem) -> NSImage {
-        if item.isDirectory && !item.isPackage { return cached("#folder") { NSWorkspace.shared.icon(for: .folder) } }
-        if item.isPackage && item.ext == "app" { return cached("app:" + item.path) { NSWorkspace.shared.icon(forFile: item.path) } }
+        if item.isDirectory && !item.isPackage { return cached("#folder") { smallCopy(NSWorkspace.shared.icon(for: .folder)) } }
+        if item.isPackage && item.ext == "app" {
+            if let hit = appCache[item.path] { return hit }
+            if appCache.count >= maxAppIcons { appCache.removeAll() }
+            let img = smallCopy(NSWorkspace.shared.icon(forFile: item.path))
+            appCache[item.path] = img
+            return img
+        }
         if item.isSymlink { return cached("#symlink") { tinted("arrow.up.forward.square", .secondaryLabelColor) } }
         if item.isDataless { return cached("#dataless") { tinted("icloud.and.arrow.down", .secondaryLabelColor) } }
         let ext = item.ext

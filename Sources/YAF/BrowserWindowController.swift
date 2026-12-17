@@ -28,6 +28,13 @@ final class SearchBox: @unchecked Sendable {
         key = k
         return s
     }
+
+    /// Search closed: let go of the previous hits (kept only to refine the next keystroke; a
+    /// broad query over a big index holds millions of them).
+    func clear() {
+        session = nil
+        key = ""
+    }
 }
 
 @MainActor
@@ -84,6 +91,37 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     /// key → (index generation, entry count, when) of the last stats computation.
     private var lastStatsAt: [String: (Int, Int, Date)] = [:]
     private var previewWork: DispatchWorkItem?
+    /// NotificationCenter tokens owned by this window (removed on close / deinit).
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    /// Becomes true once the window has been shown on screen (stays false in headless self-tests).
+    private var wasOrderedOnScreen = false
+    /// Updates arrived while this window was occluded, minimized, or hidden.
+    private var needsRefreshOnVisible = false
+
+    /// True when this window cannot be seen by the user (and thus needs zero background CPU).
+    var isDormant: Bool {
+        guard let w = window else { return true }
+        if NSApp.isHidden || w.isMiniaturized { return true }
+        if wasOrderedOnScreen && (!w.isVisible || !w.occlusionState.contains(.visible)) { return true }
+        return false
+    }
+
+    override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        wasOrderedOnScreen = true
+        refreshVisibility()
+    }
+
+    func refreshVisibility() {
+        if window?.isVisible == true { wasOrderedOnScreen = true }
+        let visible = !isDormant
+        indexer.setVisible(visible)
+        if visible && needsRefreshOnVisible {
+            needsRefreshOnVisible = false
+            reloadListingIfChanged()
+            indexProgressed()
+        }
+    }
 
     // Shelf
     let shelfStore: ShelfStore
@@ -148,24 +186,36 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         if !window.setFrameUsingName("YAFBrowser") { window.center() }
         indexer.onProgress = { [weak self] in self?.indexProgressed() }
         indexer.onFocusChanged = { [weak self] in self?.reloadListingIfChanged() }
-        NotificationCenter.default.addObserver(forName: L.didChange, object: nil, queue: .main) { [weak self] _ in
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: L.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyLanguage() }
-        }
-        NotificationCenter.default.addObserver(forName: ShelfStore.didChange, object: shelf, queue: .main) { [weak self] _ in
+        })
+        observers.append(nc.addObserver(forName: ShelfStore.didChange, object: shelf, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.renderShelf() }
-        }
-        NotificationCenter.default.addObserver(forName: ShelfStore.filesChanged, object: nil, queue: .main) { [weak self] n in
+        })
+        observers.append(nc.addObserver(forName: ShelfStore.filesChanged, object: nil, queue: .main) { [weak self] n in
             let folders = n.userInfo?["folders"] as? Set<String> ?? []
             let sender = (n.object as AnyObject?).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
                 guard let self, sender != ObjectIdentifier(self) else { return }
                 self.filesChanged(folders, select: nil)
             }
+        })
+        for name in [NSWindow.didChangeOcclusionStateNotification,
+                     NSWindow.didMiniaturizeNotification,
+                     NSWindow.didDeminiaturizeNotification] {
+            observers.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshVisibility() }
+            })
         }
         navigate(to: path, select: select, record: false)
         places.visit(path)
         renderShelf()
         updateSortIndicators()
+    }
+
+    deinit {
+        for tok in observers { NotificationCenter.default.removeObserver(tok) }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -235,7 +285,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         table.previewController = self
         table.contextMenuProvider = { [weak self] row in self?.contextMenu(forRow: row) }
         table.setDraggingSourceOperationMask([.copy, .link, .generic], forLocal: false) // rows drag out to other apps
-        preview.textPreview.onForceRender = { [weak self] in self?.perform(.forceRender) }
+        preview.onForceTextRender = { [weak self] in self?.perform(.forceRender) }
 
         let scroll = NSScrollView()
         listScroll = scroll
@@ -248,9 +298,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         scroll.autohidesScrollers = true
         // Keep size/date pinned on the right: the name column absorbs width changes.
         scroll.contentView.postsFrameChangedNotifications = true
-        NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
+        observers.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.fitColumns() }
-        }
+        })
 
         let split = GapSplitView()
         self.split = split
@@ -379,8 +429,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         }
         updateIndexLabel()
         table.reloadData() // dates ("Today"), sizes
-        preview.textPreview.refreshLabels()
-        preview.tileGrid.updateHeader()
+        preview.refreshLabelsIfLoaded()
         preview.vizModel.languageTick += 1
         preview.overviewModel.languageTick += 1
         renderShelf()
@@ -442,6 +491,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         return Date().timeIntervalSince(t0)
     }
     var folderTableReadyForTesting: Bool { indexer.table != nil }
+    func setVisibleForTesting(_ v: Bool) { indexer.setVisible(v) }
     var describedFoldersForTesting: Set<String> { describedFolders }
     func resetDescribedFoldersForTesting() { describedFolders.removeAll() }
     var rowNamesForTesting: [String] { rows.map(\.item.name) }
@@ -486,11 +536,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func navigate(to path: String, select name: String?, record: Bool = true) {
-        if let sel = selectedRow, mode == .normal { selectionMemory[currentPath] = sel.item.name }
+        if let sel = selectedRow, mode == .normal {
+            if selectionMemory.count > 500 { selectionMemory.removeAll() }
+            selectionMemory[currentPath] = sel.item.name
+        }
         if prompt != nil { endPrompt() }
         let moved = path != currentPath
         if record && moved {
             backStack.append(currentPath)
+            if backStack.count > 200 { backStack.removeFirst(backStack.count - 200) }
             forwardStack.removeAll()
         }
         currentPath = path
@@ -755,6 +809,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         searchKind = .recursive
         jumpRows = []
         searchBox.latest.add(1, ordering: .relaxed)
+        let box = searchBox
+        searchQueue.async { box.clear() }
         let selected = selectedRow?.item
         searchField.stringValue = ""
         configureInputBar()
@@ -841,6 +897,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Index progress, folder sizes, visualization
 
     private func indexProgressed() {
+        if isDormant { needsRefreshOnVisible = true; return }
         updateIndexLabel()
         if mode == .search && searchKind == .recursive && !query.isEmpty { runSearch(keepSelection: true) }
         refreshDirSizes(force: false)
@@ -869,6 +926,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private func shouldRecompute(_ key: String, _ snap: FileIndex.Snapshot, table: FolderTable?, force: Bool) -> Bool {
         // Same generation and count = same content (the walk only appends within a generation).
         let source = table.map { ($0.indexID, -1) } ?? (snap.indexID, snap.entryCount)
+        if lastStatsAt.count > 500 { lastStatsAt.removeAll() }
         if force { lastStatsAt[key] = (source.0, source.1, Date()); return true }
         if let (gen, n, t) = lastStatsAt[key] {
             if gen == source.0 && n == source.1 { return false }
@@ -990,6 +1048,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         }
         let visible = includeHidden ? all : all.filter { !$0.isHidden }
         let hasMedia = visible.contains(where: \.isVisualMedia)
+        if lastHasMedia.count > 500 { lastHasMedia.removeAll() }
+        if lastVizMode.count > 500 { lastVizMode.removeAll() }
         lastHasMedia[target.path] = hasMedia
         var mode = vizModeOverride[target.path] ?? (FolderPresentation.prefersTiles(visible) ? .tiles : .overview)
         if mode == .tiles && !hasMedia { mode = .overview }
@@ -1016,7 +1076,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private var descriptionWork: DispatchWorkItem?
-    private var descriptionCache: [String: FolderDescription?] = [:] // key: folder + README/manifest size·mtime
+    /// Shared across windows and bounded so multiple open windows don't duplicate README caches.
+    private static var descriptionCache: [String: FolderDescription?] = [:] // key: folder + README/manifest size·mtime
     private var describedFolders: Set<String> = []                    // folders whose files were actually read
 
     /// Stage 3: only when the cursor rests (180 ms) do we open README / manifests — holding `j`
@@ -1024,7 +1085,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     private func scheduleDescription(for path: String, entries: [FileItem]) {
         descriptionWork?.cancel()
         let key = FolderDescription.cacheKey(folder: path, entries: entries)
-        if let cached = descriptionCache[key] { preview.overviewModel.description = cached; return }
+        if let cached = Self.descriptionCache[key] { preview.overviewModel.description = cached; return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, case .overview(let p) = self.preview.content, p == path else { return }
@@ -1033,8 +1094,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            if self.descriptionCache.count > 2_000 { self.descriptionCache.removeAll() } // bounded
-                            self.descriptionCache[key] = desc
+                            if Self.descriptionCache.count > 500 { Self.descriptionCache.removeAll() } // bounded
+                            Self.descriptionCache[key] = desc
                             self.describedFolders.insert(path)
                             if case .overview(let p) = self.preview.content, p == path { self.preview.overviewModel.description = desc }
                         }
@@ -1103,7 +1164,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     var quickLookURL: URL? { selectedRow?.item.url }
 
     func windowWillClose(_ notification: Notification) {
+        previewWork?.cancel(); previewWork = nil
+        descriptionWork?.cancel(); descriptionWork = nil
         searchBox.latest.add(1, ordering: .relaxed)
+        let box = searchBox
+        searchQueue.async { box.clear() }
+        for tok in observers { NotificationCenter.default.removeObserver(tok) }
+        observers.removeAll()
+        preview.teardown()
+        items = []; rows = []; jumpRows = []; dirSizes = [:]
+        selectionMemory = [:]; lastStatsAt = [:]; lastVizMode = [:]; lastHasMedia = [:]
         indexer.shutdown()
     }
 }
@@ -1510,6 +1580,7 @@ extension BrowserWindowController {
     /// The folder on screen changed on disk (FSEvents): re-read it in place. Unlike `navigate`, this
     /// keeps search mode, the folder view and the preview; nothing happens if the listing is the same.
     func reloadListingIfChanged() {
+        if isDormant { needsRefreshOnVisible = true; return }
         guard mode == .normal, case .idle = pasteState else { listingStale = true; return }
         listingStale = false
         let byName = sortOrder == ListOrder()

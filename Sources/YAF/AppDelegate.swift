@@ -4,15 +4,58 @@ import YAFCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controllers: [BrowserWindowController] = []
+    private var windowCloseObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
+    private var memoryPressure: DispatchSourceMemoryPressure?
+    private var idleTrimTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
         NotificationCenter.default.addObserver(forName: L.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { NSApp.mainMenu = self?.makeMenu() }
         }
-        // Keep the on-disk thumbnail cache bounded (oldest first), off the launch path.
+        // Keep the on-disk thumbnail cache bounded (oldest first), deferred off the launch path.
         let thumbs = Thumbnails.shared
-        DispatchQueue.global(qos: .background).async { thumbs.trimDisk(maxBytes: 1 << 30) }
+        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 10) { thumbs.trimDisk(maxBytes: 1 << 30) }
+        // The system is short of memory: give back everything that can be rebuilt/decoded again.
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler {
+            MainActor.assumeIsolated {
+                Thumbnails.shared.clearMemory()
+                ImagePreviewView.clearCache()
+                IndexPool.shared.trimForIdle(dropIdle: true, dropTables: true, remapDrifted: true)
+            }
+        }
+        pressure.activate()
+        memoryPressure = pressure
+        // Background/idle awareness: trim caches and pause heavy work when YAF is not in use.
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.idleTrimTimer?.invalidate(); self?.idleTrimTimer = nil
+                IndexPool.shared.appIsActive = true
+            }
+        }
+        nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                IndexPool.shared.appIsActive = false
+                self?.scheduleIdleTrim(after: 30)
+            }
+        }
+        nc.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                IndexPool.shared.appIsActive = false
+                self?.controllers.forEach { $0.refreshVisibility() }
+                Thumbnails.shared.clearMemory()
+                ImagePreviewView.clearCache()
+                self?.scheduleIdleTrim(after: 5)
+            }
+        }
+        nc.addObserver(forName: NSApplication.didUnhideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.idleTrimTimer?.invalidate(); self?.idleTrimTimer = nil
+                self?.controllers.forEach { $0.refreshVisibility() }
+            }
+        }
         let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
         if let path = args.first {
             // Dev path: binary run directly (`YAF ~/dev`), not through Launch Services.
@@ -32,6 +75,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NotificationCenter.default.addObserver(forName: BrowserWindowController.didNavigate, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.saveSession() }
+        }
+    }
+
+    private func scheduleIdleTrim(after seconds: TimeInterval) {
+        idleTrimTimer?.invalidate()
+        idleTrimTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.idleTrimTimer = nil
+                guard !NSApp.isActive else { return }
+                Thumbnails.shared.clearMemory()
+                ImagePreviewView.clearCache()
+                IndexPool.shared.trimForIdle(dropIdle: false, dropTables: true, remapDrifted: true)
+            }
         }
     }
 
@@ -85,13 +141,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controllers.append(c)
         c.showWindow(nil)
         saveSession()
-        // Forget closed windows so they are neither reused nor kept alive.
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: c.window, queue: .main) { [weak self, weak c] _ in
+        // Forget closed windows (and remove their observer token) so nothing leaks.
+        let cid = ObjectIdentifier(c)
+        let token = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: c.window, queue: .main) { [weak self, weak c] _ in
             MainActor.assumeIsolated {
+                if let tok = self?.windowCloseObservers.removeValue(forKey: cid) {
+                    NotificationCenter.default.removeObserver(tok)
+                }
                 self?.controllers.removeAll { $0 === c }
                 self?.saveSession()
             }
         }
+        windowCloseObservers[cid] = token
     }
 
     private func makeMenu() -> NSMenu {

@@ -185,6 +185,16 @@ final class TextPreviewView: NSView {
         }
     }
 
+    func clearContent() {
+        generation += 1
+        currentPath = nil
+        isLoading = false
+        shown = nil
+        textView.textStorage?.setAttributedString(NSAttributedString())
+        banner.isHidden = true
+        info.stringValue = ""
+    }
+
     func scroll(pages: CGFloat) { scroll.scroll(pages: pages) }
     var scrollOffset: CGFloat { scroll.scrollOffset }
 

@@ -169,6 +169,21 @@ extension SelfTest {
                "loads +\(pool.loadsForTesting - loads3) walks +\(pool.walksStartedForTesting - walks3)")
         let ts3 = wait { store.load(root: root, options: WalkOptions.configured(includeHidden: false)) != nil }
         report("…and is replaced by a good one", ts3 != nil, ms(ts3))
+
+        // 7. Dormancy: when invisible, idle trim drops FolderTable and FSEvents buffer without
+        //    rebuilding; waking flushes buffered changes and rebuilds the table.
+        c6.setVisibleForTesting(false)
+        pool.trimForIdle(dropIdle: false, dropTables: true, remapDrifted: false)
+        let buildsDormant = c6.tableBuildsForTesting
+        report("idle trim drops FolderTable while invisible", !c6.folderTableReadyForTesting)
+        file("sub/while-dormant.txt")
+        spin(0.8)
+        report("no FolderTable rebuild while dormant", !c6.folderTableReadyForTesting && c6.tableBuildsForTesting == buildsDormant,
+               "builds +\(c6.tableBuildsForTesting - buildsDormant)")
+        c6.setVisibleForTesting(true)
+        let twake = wait { paths(c6).contains("sub/while-dormant.txt") && c6.folderTableReadyForTesting }
+        report("waking flushes buffered FSEvents and rebuilds table", twake != nil, ms(twake))
+
         c6.window!.close()
         pool.dropIdleForTesting()
         print(ok ? "selftest-indexpool: OK" : "selftest-indexpool: FAILED")

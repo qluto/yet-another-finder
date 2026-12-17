@@ -27,6 +27,16 @@ final class OverviewModel {
         var badges: [FolderProfile.Badge]
         var chain: [String]
     }
+
+    func clear() {
+        profile = nil
+        branch = nil
+        children = []
+        stats = nil
+        childInfo = [:]
+        description = nil
+        childExtras = [:]
+    }
 }
 
 struct OverviewView: View {

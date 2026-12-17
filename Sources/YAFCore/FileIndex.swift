@@ -2,7 +2,7 @@ import Foundation
 import Synchronization
 
 /// Per-entry flag bits stored in an `IndexChunk`.
-public struct EntryFlags: OptionSet, Sendable {
+public struct EntryFlags: OptionSet, Sendable, BitwiseCopyable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     public static let directory = EntryFlags(rawValue: 1 << 0)
@@ -12,25 +12,112 @@ public struct EntryFlags: OptionSet, Sendable {
     public static let symlink = EntryFlags(rawValue: 1 << 4)
 }
 
+/// Read-only array of plain values that lives either in memory of its own or inside a
+/// memory-mapped index file (`IndexStore`); `owner` keeps that memory alive. Mapped pages are
+/// clean: they do not count toward the app's memory footprint, and the system can drop them
+/// under pressure and read them back from the file.
+public struct Column<T: BitwiseCopyable>: RandomAccessCollection, @unchecked Sendable {
+    let base: UnsafeBufferPointer<T>
+    private let owner: AnyObject?
+
+    init(base: UnsafeBufferPointer<T>, owner: AnyObject) {
+        self.base = base; self.owner = owner
+    }
+
+    /// A copy of `values` in an allocation of exactly their size.
+    init(_ values: [T]) {
+        let p = UnsafeMutableBufferPointer<T>.allocate(capacity: values.count)
+        _ = p.initialize(fromContentsOf: values)
+        base = UnsafeBufferPointer(p)
+        owner = Allocation(p)
+    }
+
+    public var startIndex: Int { 0 }
+    public var endIndex: Int { base.count }
+    @inline(__always) public subscript(i: Int) -> T { base[i] }
+
+    public func withUnsafeBufferPointer<R>(_ body: (UnsafeBufferPointer<T>) throws -> R) rethrows -> R { try body(base) }
+    public func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R { try body(UnsafeRawBufferPointer(base)) }
+
+    private final class Allocation {
+        let p: UnsafeMutableBufferPointer<T>
+        init(_ p: UnsafeMutableBufferPointer<T>) { self.p = p }
+        deinit { p.deallocate() }
+    }
+}
+
+/// One region holding all of a chunk's columns. Big ones are mapped from the system directly,
+/// so freeing a chunk gives its pages back at once (freed malloc memory of this size stays in
+/// the process, still counted in its footprint).
+final class ChunkMemory: @unchecked Sendable {
+    let base: UnsafeMutableRawPointer
+    private let size: Int
+    private let mapped: Bool
+    static let mapThreshold = 64 << 10
+
+    init(size: Int) {
+        self.size = max(size, 8)
+        if self.size >= Self.mapThreshold,
+           let p = mmap(nil, self.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), p != MAP_FAILED {
+            base = p; mapped = true
+        } else {
+            base = UnsafeMutableRawPointer.allocate(byteCount: self.size, alignment: 8); mapped = false
+        }
+    }
+
+    deinit { if mapped { munmap(base, size) } else { base.deallocate() } }
+
+    /// Copies `values` to `offset` (aligned for `T`) and returns them as a column.
+    func column<T: BitwiseCopyable>(_ values: [T], at offset: Int) -> Column<T> {
+        let p = (base + offset).bindMemory(to: T.self, capacity: values.count)
+        values.withUnsafeBufferPointer { src in if let s = src.baseAddress { p.initialize(from: s, count: values.count) } }
+        return Column(base: UnsafeBufferPointer(start: p, count: values.count), owner: self)
+    }
+
+    /// Copies `src` to `offset` (aligned for `T`) and returns it as a column.
+    func column<T: BitwiseCopyable>(from src: UnsafeBufferPointer<T>, at offset: Int) -> Column<T> {
+        let p = (base + offset).bindMemory(to: T.self, capacity: src.count)
+        if let s = src.baseAddress, src.count > 0 { p.initialize(from: s, count: src.count) }
+        return Column(base: UnsafeBufferPointer(start: p, count: src.count), owner: self)
+    }
+
+    /// Zero-initialized mutable slice at `offset` (already zeroed by the kernel when `mapped`).
+    func zeroed<T: BitwiseCopyable>(_ type: T.Type, count: Int, at offset: Int) -> UnsafeMutableBufferPointer<T> {
+        let raw = base + offset
+        if !mapped && count > 0 { memset(raw, 0, count * MemoryLayout<T>.stride) }
+        let p = raw.bindMemory(to: T.self, capacity: count)
+        return UnsafeMutableBufferPointer(start: p, count: count)
+    }
+
+    /// Wraps a slice already initialized inside `self` as a read-only `Column<T>`.
+    func view<T: BitwiseCopyable>(_ buf: UnsafeMutableBufferPointer<T>) -> Column<T> {
+        Column(base: UnsafeBufferPointer(buf), owner: self)
+    }
+}
+
+extension Column: Equatable where T: Equatable {
+    public static func == (a: Column, b: Column) -> Bool { a.elementsEqual(b) }
+}
+
 /// Immutable block of up to a few thousand entries. Paths are stored as NFC UTF-8
 /// relative to the index root in one contiguous buffer, so matching never allocates.
+/// There is no lower-cased copy: a case-insensitive search folds ASCII as it reads
+/// (`FuzzyMatcher`), which halves what the paths cost in memory.
 public final class IndexChunk: Sendable {
-    public let bytes: [UInt8]
-    /// Same as `bytes` with ASCII folded to lower case (for smart-case matching).
-    public let lower: [UInt8]
+    public let bytes: Column<UInt8>
     /// `starts[i]..<starts[i+1]` is entry i's path.
-    public let starts: [UInt32]
+    public let starts: Column<UInt32>
     /// Offset of the basename inside the entry's path.
-    public let baseOffsets: [UInt16]
-    public let sizes: [Int64]
-    public let mtimes: [Int64]
-    public let flags: [EntryFlags]
+    public let baseOffsets: Column<UInt16>
+    public let sizes: Column<Int64>
+    public let mtimes: Column<Int64>
+    public let flags: Column<EntryFlags>
 
     public var count: Int { sizes.count }
 
-    init(bytes: [UInt8], lower: [UInt8], starts: [UInt32], baseOffsets: [UInt16],
-         sizes: [Int64], mtimes: [Int64], flags: [EntryFlags]) {
-        self.bytes = bytes; self.lower = lower; self.starts = starts; self.baseOffsets = baseOffsets
+    init(bytes: Column<UInt8>, starts: Column<UInt32>, baseOffsets: Column<UInt16>,
+         sizes: Column<Int64>, mtimes: Column<Int64>, flags: Column<EntryFlags>) {
+        self.bytes = bytes; self.starts = starts; self.baseOffsets = baseOffsets
         self.sizes = sizes; self.mtimes = mtimes; self.flags = flags
     }
 
@@ -45,20 +132,32 @@ public final class IndexChunk: Sendable {
 struct ChunkBuilder {
     static let capacity = 4096
     var bytes: [UInt8] = []
-    var lower: [UInt8] = []
     var starts: [UInt32] = [0]
     var baseOffsets: [UInt16] = []
     var sizes: [Int64] = []
     var mtimes: [Int64] = []
     var flags: [EntryFlags] = []
 
-    init() { reserve() }
+    init(reserveFull: Bool = true) {
+        if reserveFull { reserve() }
+    }
+
+    init(byteCapacity: Int, entryCapacity: Int) {
+        bytes.reserveCapacity(byteCapacity)
+        starts.reserveCapacity(entryCapacity + 1)
+        baseOffsets.reserveCapacity(entryCapacity)
+        sizes.reserveCapacity(entryCapacity)
+        mtimes.reserveCapacity(entryCapacity)
+        flags.reserveCapacity(entryCapacity)
+    }
 
     private mutating func reserve() {
-        bytes.reserveCapacity(Self.capacity * 64)
-        lower.reserveCapacity(Self.capacity * 64)
+        bytes.reserveCapacity(Self.capacity * 128)
         starts.reserveCapacity(Self.capacity + 1)
+        baseOffsets.reserveCapacity(Self.capacity)
         sizes.reserveCapacity(Self.capacity)
+        mtimes.reserveCapacity(Self.capacity)
+        flags.reserveCapacity(Self.capacity)
     }
 
     var count: Int { sizes.count }
@@ -71,13 +170,7 @@ struct ChunkBuilder {
         let base = Int(starts[starts.count - 1])
         let baseOffset = bytes.count - base
         appendNormalized(name)
-        let end = bytes.count
-        // ASCII-only lowercase fold; multi-byte sequences are copied unchanged.
-        for i in lower.count..<end {
-            let b = bytes[i]
-            lower.append((b >= 65 && b <= 90) ? b | 0x20 : b)
-        }
-        starts.append(UInt32(end))
+        starts.append(UInt32(bytes.count))
         baseOffsets.append(UInt16(clamping: baseOffset))
         sizes.append(size)
         mtimes.append(mtime)
@@ -99,7 +192,6 @@ struct ChunkBuilder {
     mutating func appendCopy(_ c: IndexChunk, _ i: Int, mtime: Int64) {
         let s = Int(c.starts[i]), e = Int(c.starts[i + 1])
         bytes.append(contentsOf: c.bytes[s..<e])
-        lower.append(contentsOf: c.lower[s..<e])
         starts.append(UInt32(bytes.count))
         baseOffsets.append(c.baseOffsets[i])
         sizes.append(c.sizes[i])
@@ -107,13 +199,28 @@ struct ChunkBuilder {
         flags.append(c.flags[i])
     }
 
-    static let emptyChunk = IndexChunk(bytes: [], lower: [], starts: [0], baseOffsets: [], sizes: [], mtimes: [], flags: [])
+    static let emptyChunk = IndexChunk(bytes: Column([]), starts: Column([0]), baseOffsets: Column([]),
+                                       sizes: Column([]), mtimes: Column([]), flags: Column([]))
 
+    /// The entries so far as a chunk: copied into one region of exactly their size, laid out like
+    /// a chunk in a saved file (the builder's arrays grow by doubling; handing those over kept
+    /// ~50% unused capacity alive). The builder keeps its buffers for the next chunk.
     mutating func take() -> IndexChunk? {
         guard count > 0 else { return nil }
-        let c = IndexChunk(bytes: bytes, lower: lower, starts: starts, baseOffsets: baseOffsets,
-                           sizes: sizes, mtimes: mtimes, flags: flags)
-        self = ChunkBuilder()
+        func pad(_ n: Int) -> Int { (n + 7) & ~7 }
+        let n = count
+        let oStarts = pad(bytes.count), oBase = pad(oStarts + (n + 1) * 4), oSizes = pad(oBase + n * 2)
+        let oMtimes = oSizes + n * 8, oFlags = oMtimes + n * 8
+        let mem = ChunkMemory(size: oFlags + n)
+        let c = IndexChunk(bytes: mem.column(bytes, at: 0), starts: mem.column(starts, at: oStarts),
+                           baseOffsets: mem.column(baseOffsets, at: oBase), sizes: mem.column(sizes, at: oSizes),
+                           mtimes: mem.column(mtimes, at: oMtimes), flags: mem.column(flags, at: oFlags))
+        bytes.removeAll(keepingCapacity: true)
+        starts.removeAll(keepingCapacity: true); starts.append(0)
+        baseOffsets.removeAll(keepingCapacity: true)
+        sizes.removeAll(keepingCapacity: true)
+        mtimes.removeAll(keepingCapacity: true)
+        flags.removeAll(keepingCapacity: true)
         return c
     }
 }
@@ -154,6 +261,20 @@ public final class FileIndex: Sendable {
         let gen = Self.nextID.add(1, ordering: .relaxed).newValue
         let n = chunks.reduce(0) { $0 + $1.count }
         state.withLock { $0.chunks = chunks; $0.entryCount = n; $0.generation = gen }
+    }
+
+    /// Puts `mapped` (the same entries, as just saved and mapped back from disk) in place of the
+    /// chunks in memory, keeping the generation: positions stay valid. Returns which chunk
+    /// replaced which, or nil (nothing changed) when the shapes differ.
+    func swapStorage(_ mapped: [IndexChunk]) -> [ObjectIdentifier: IndexChunk]? {
+        state.withLock { st -> [ObjectIdentifier: IndexChunk]? in
+            guard st.complete, st.chunks.count == mapped.count,
+                  zip(st.chunks, mapped).allSatisfy({ $0.count == $1.count && $0.bytes.count == $1.bytes.count }) else { return nil }
+            var map: [ObjectIdentifier: IndexChunk] = [:]
+            for (old, new) in zip(st.chunks, mapped) { map[ObjectIdentifier(old)] = new }
+            st.chunks = mapped
+            return map
+        }
     }
 
     /// Fills an empty index from saved chunks in one step and completes it ("a walk that took

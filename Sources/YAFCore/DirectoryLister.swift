@@ -34,9 +34,22 @@ extension RawEntry {
 
 /// Fastest-in-class single-syscall-per-batch lister (name, type, size, mtime, flags, dev).
 public struct BulkLister: DirectoryLister {
+    /// Default buffer for single-directory calls (small enough to avoid 256 KB heap churn on
+    /// frequent folder reads while still fitting ~400 entries per syscall).
+    public static let defaultBufferSize = 32 * 1024
+    /// Larger buffer reused per worker thread during parallel walks.
+    public static let walkBufferSize = 256 * 1024
+
     public init() {}
 
     public func forEachEntry(inDirectory path: String, _ body: (borrowing RawEntry) -> Void) -> Int32 {
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: Self.defaultBufferSize, alignment: 16)
+        defer { buf.deallocate() }
+        return forEachEntry(inDirectory: path, buffer: buf, bufferSize: Self.defaultBufferSize, body)
+    }
+
+    public func forEachEntry(inDirectory path: String, buffer buf: UnsafeMutableRawPointer, bufferSize bufSize: Int,
+                             _ body: (borrowing RawEntry) -> Void) -> Int32 {
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         if fd < 0 { return errno }
         defer { close(fd) }
@@ -47,10 +60,6 @@ public struct BulkLister: DirectoryLister {
             | attrgroup_t(ATTR_CMN_ERROR) | attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_OBJTYPE)
             | attrgroup_t(ATTR_CMN_MODTIME) | attrgroup_t(ATTR_CMN_FLAGS)
         al.fileattr = attrgroup_t(ATTR_FILE_TOTALSIZE)
-
-        let bufSize = 256 * 1024
-        let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
-        defer { buf.deallocate() }
 
         while true {
             let count = getattrlistbulk(fd, &al, buf, bufSize, 0)

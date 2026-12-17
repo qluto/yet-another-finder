@@ -46,7 +46,6 @@ import Testing
         #expect(chunks.count == orig.count)
         for (a, b) in zip(chunks, orig) {
             #expect(a.bytes == b.bytes)
-            #expect(a.lower == b.lower)
             #expect(a.starts == b.starts)
             #expect(a.baseOffsets == b.baseOffsets)
             #expect(a.sizes == b.sizes)
@@ -295,5 +294,57 @@ import Testing
         let again = FileIndex(root: root)
         #expect(store.restore(into: again, options: opts)?.lastEventId == newId)
         #expect(entries(again) == want)
+    }
+
+    // MARK: Mapped storage
+
+    /// Loaded chunks are read in place from the file: every array is aligned for its type, and
+    /// the data stays readable after the file is replaced (save = rename) or deleted.
+    @Test func loadedChunksAreMappedAlignedAndOutliveTheFile() throws {
+        // Odd path lengths, so the arrays after `bytes` would be misaligned without padding.
+        let root = try makeTree(["a", "bb/ccc", "dddd/eeeee/ffffff.x", "日本語/が.txt"] + (0..<300).map { "n/\($0)" })
+        let store = tempStore()
+        defer { try? fm.removeItem(atPath: root); try? fm.removeItem(at: store.directory) }
+        let opts = WalkOptions(threads: 2)
+        let idx = walked(root, opts)
+        #expect(store.save(idx.snapshot(), root: root, options: opts, lastEventId: 1))
+        let loaded = FileIndex(root: root)
+        _ = try #require(store.restore(into: loaded, options: opts))
+        for c in loaded.snapshot().chunks {
+            func aligned<T>(_ col: Column<T>) -> Bool { Int(bitPattern: col.base.baseAddress) % MemoryLayout<T>.alignment == 0 }
+            #expect(aligned(c.starts) && aligned(c.baseOffsets) && aligned(c.sizes) && aligned(c.mtimes))
+        }
+        // Replaced by a new save, then deleted: the loaded index keeps its contents.
+        #expect(store.save(walked(root, opts).snapshot(), root: root, options: opts, lastEventId: 2))
+        store.remove(root: root, options: opts)
+        #expect(entries(loaded) == entries(idx))
+        #expect(SearchSession(limit: 10).search(FuzzyQuery("が"), in: loaded.snapshot()).total == 1)
+    }
+
+    /// After a fresh walk is saved, the index switches to the mapped copy: same generation (search
+    /// positions stay valid), same entries, and updates keep working on top of it.
+    @Test func walkedIndexSwitchesToTheSavedCopy() throws {
+        let root = try makeTree(["keep/a.txt", "keep/b.txt", "x/y/z.md"] + (0..<5000).map { "gen/\($0 / 100)/f\($0)" })
+        let store = tempStore()
+        defer { try? fm.removeItem(atPath: root); try? fm.removeItem(at: store.directory) }
+        let opts = WalkOptions(threads: 2)
+        let idx = walked(root, opts)
+        let updater = try #require(IndexUpdater(index: idx, options: opts))
+        let before = idx.snapshot()
+        let hits = SearchSession(limit: 50).search(FuzzyQuery("f42"), in: before)
+        #expect(store.save(before, root: root, options: opts, lastEventId: 1))
+        let mapped = try #require(store.load(root: root, options: opts)?.chunks)
+        #expect(updater.useSaved(mapped))
+        let after = idx.snapshot()
+        #expect(after.indexID == before.indexID)
+        #expect(zip(after.chunks, mapped).allSatisfy { $0 === $1 })
+        #expect(entries(idx) == entries(walked(root, opts)))
+        for h in hits.top { #expect(before.chunks[Int(h.chunk)].path(Int(h.index)) == after.chunks[Int(h.chunk)].path(Int(h.index))) }
+        // A different shape is refused and changes nothing.
+        if mapped.count > 1 { #expect(!updater.useSaved(Array(mapped.dropLast()))) }
+
+        try Data("n".utf8).write(to: URL(fileURLWithPath: root + "/keep/new.txt"))
+        _ = updater.apply([IndexChange(relPath: "keep")])
+        #expect(entries(idx) == entries(walked(root, opts)))
     }
 }
